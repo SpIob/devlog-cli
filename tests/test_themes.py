@@ -189,6 +189,75 @@ def test_load_theme_warns_and_falls_back_on_bad_toml(tmp_path, monkeypatch):
     assert palette == themes.DEFAULT_THEME
 
 
+def test_load_theme_falls_back_on_non_utf8_file(tmp_path, monkeypatch):
+    """A theme saved as UTF-16 (Notepad / PowerShell redirect on Windows)
+    must fall back to the defaults with a warning — not crash every
+    devlog command with a raw UnicodeDecodeError.
+
+    Regression: `tomllib.load` decodes the file as UTF-8 and raised
+    UnicodeDecodeError, which is a ValueError and slipped past the
+    (OSError, TypeError) handler, bricking the whole CLI until the
+    user manually deleted theme.toml.
+    """
+    monkeypatch.setenv("DEVLOG_DATA_DIR", str(tmp_path / "d"))
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "theme.toml").write_text(
+        '[palette]\ndate = "red"\n',
+        encoding="utf-16",
+    )
+
+    buf = io.StringIO()
+    palette = themes.load_theme(warn_stream=buf)
+    assert palette == themes.DEFAULT_THEME
+    assert "cannot read theme file" in buf.getvalue()
+
+
+def test_load_theme_strict_collects_non_utf8_warning(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEVLOG_DATA_DIR", str(tmp_path / "d"))
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "theme.toml").write_text('[palette]\ndate = "red"\n', encoding="utf-16")
+    palette, warnings = themes.load_theme(strict=True)
+    assert palette == themes.DEFAULT_THEME
+    assert len(warnings) == 1
+    assert "cannot read theme file" in warnings[0]
+
+
+def test_get_theme_status_reports_non_utf8_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEVLOG_DATA_DIR", str(tmp_path / "d"))
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "theme.toml").write_text('[palette]\ndate = "red"\n', encoding="utf-16")
+    status = themes.get_theme_status()
+    assert status.startswith("error:")
+    assert "utf-8" in status.lower()
+
+
+def test_broken_theme_file_does_not_crash_list_cli(tmp_path, monkeypatch):
+    """`devlog list` with an undecodable theme file must still work
+    (exit 0, default theme), per the "broken theme must never break a
+    working devlog invocation" guarantee.
+    """
+    monkeypatch.setenv("DEVLOG_DATA_DIR", str(tmp_path / "d"))
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "theme.toml").write_text('[palette]\ndate = "red"\n', encoding="utf-16")
+
+    runner = CliRunner()
+    result = runner.invoke(main, ["list"])
+    assert result.exit_code == 0, result.output
+    assert not isinstance(result.exception, UnicodeDecodeError)
+
+
+def test_theme_set_rejects_non_utf8_source_cleanly(theme_runner, tmp_path):
+    """`theme set <utf16-file>` exits 1 with a clean panel, no traceback."""
+    src = tmp_path / "utf16.toml"
+    src.write_text('[palette]\ndate = "red"\n', encoding="utf-16")
+    result = theme_runner.invoke(main, ["theme", "set", str(src)])
+    assert result.exit_code == 1
+    assert "utf-8" in result.output.lower()
+    assert not isinstance(result.exception, UnicodeDecodeError)
+    # Nothing was installed
+    assert not themes.get_theme_path().exists()
+
+
 def test_load_theme_drops_unknown_role_keys_silently(tmp_path, monkeypatch):
     """Unknown role keys are dropped silently on load. The warning is
     emitted only at the `theme set` site, so a stale theme.toml with
@@ -977,6 +1046,97 @@ def test_export_template_uses_build_theme_toml():
 # ---------------------------------------------------------------------------
 # theme_preview module
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# TOML escaping of control characters (regression)
+# ---------------------------------------------------------------------------
+
+
+def test_build_theme_toml_escapes_control_characters():
+    """C0 control chars (and DEL) in --name/--description must be
+    \\uXXXX-escaped so the produced theme.toml always re-parses.
+
+    Regression: only \\n/\\t/\\r were handled; a vertical tab in a pasted
+    name wrote a file tomllib rejects — the wizard still printed
+    success, and every later invocation silently fell back to the
+    default theme.
+    """
+    name = "a" + chr(11) + "b"  # vertical tab
+    text = themes.build_theme_toml({}, name=name, description="d" + chr(127))
+    data = tomllib.loads(text)  # must not raise
+    assert data["meta"]["name"] == name
+    assert data["meta"]["description"] == "d" + chr(127)
+    # Newline/tab/CR keep their readable escape forms.
+    data2 = tomllib.loads(themes.build_theme_toml({}, name="a\nb\tc\rd"))
+    assert data2["meta"]["name"] == "a\nb\tc\rd"
+
+
+def test_theme_create_with_control_char_name_leaves_valid_theme(theme_runner):
+    """`theme create --name <with vertical tab>` must install a theme
+    that actually parses (status ok), not a poisoned file."""
+    result = theme_runner.invoke(
+        main,
+        ["theme", "create", "--name", "a" + chr(11) + "b", "--from", "nord"],
+        input="\n" * 28,
+    )
+    assert result.exit_code == 0, result.output
+    themes.reset_cache()
+    assert themes.get_theme_status() == "ok"
+
+
+def test_theme_export_with_control_char_name_round_trips(theme_runner, tmp_path):
+    out = tmp_path / "out.toml"
+    result = theme_runner.invoke(
+        main, ["theme", "export", "--output", str(out), "--name", "a" + chr(11) + "b"]
+    )
+    assert result.exit_code == 0, result.output
+    data = tomllib.loads(out.read_text(encoding="utf-8"))
+    assert data["meta"]["name"] == "a" + chr(11) + "b"
+
+
+# ---------------------------------------------------------------------------
+# Bundled theme path on zip-based installs (regression)
+# ---------------------------------------------------------------------------
+
+
+class _FakeZipTraversable:
+    """Stands in for a zip-backed Traversable (not a Path): division
+    resolves to itself, is_file() is always True, bytes come from a
+    stub palette."""
+
+    CONTENT = b"[palette]\ndate = 'red'\n"
+
+    def __truediv__(self, name):
+        return self
+
+    def is_file(self):
+        return True
+
+    def read_bytes(self):
+        return self.CONTENT
+
+
+def test_get_builtin_theme_path_zip_install_uses_persistent_cache(monkeypatch, tmp_path):
+    """On a zip/frozen install the as_file temp dir is deleted when the
+    context exits — the returned path must be a PERSISTENT cache copy,
+    not a dead temp path."""
+    monkeypatch.setattr(themes, "_builtins_dir", lambda: _FakeZipTraversable())
+    path = themes.get_builtin_theme_path("nord")
+    assert path.parent.name == "theme-cache"
+    assert path.read_bytes() == _FakeZipTraversable.CONTENT
+    # And the copy parses like a real theme file.
+    assert themes._parse_file(path)["date"] == "red"
+
+
+def test_get_builtin_theme_path_regular_install_returns_real_file(monkeypatch, tmp_path):
+    """The fast path (real filesystem package) must keep returning the
+    on-disk builtin file, not a cache copy."""
+    real_root = Path(themes.__file__).parent / "builtins"
+    monkeypatch.setattr(themes, "_builtins_dir", lambda: real_root)
+    path = themes.get_builtin_theme_path("nord")
+    assert path == real_root / "nord.toml"
+    assert path.is_file()
 
 
 def test_render_preview_returns_string():

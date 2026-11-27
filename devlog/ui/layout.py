@@ -160,6 +160,7 @@ def entries_table(
     widths = _column_widths()
     narrow = _is_narrow_terminal()
     very_narrow = False
+    date_len = COL_DATE_WIDTH
 
     if narrow:
         # Build a one-line warning on STDERR. We print here (instead of
@@ -189,10 +190,21 @@ def entries_table(
             id_w = COL_ID_WIDTH
             date_w = COL_DATE_WIDTH
         col_budget = raw_w - 4
-        msg_w = max(
-            COL_MESSAGE_MIN,
-            col_budget - id_w - date_w - (3 * _COL_PADDING),
-        )
+        natural = col_budget - id_w - date_w - (3 * _COL_PADDING)
+        date_len = 16
+        if natural < 1:
+            # Even a 1-char message doesn't fit: shorten the date to
+            # YYYY-MM-DD as a last resort before letting Rich crush the
+            # ID column.
+            date_w = 10
+            natural = col_budget - id_w - date_w - (3 * _COL_PADDING)
+            date_len = 10
+        # Protect the 27-char message floor only while the table actually
+        # fits. Below that, the message column shrinks FIRST — letting
+        # Rich squeeze the declared widths instead crushes the ID column
+        # to nothing, which is worse: rows become unidentifiable (no id
+        # → `devlog show <id>` impossible).
+        msg_w = max(1, natural)
         widths = {
             "id": id_w,
             "date": date_w,
@@ -266,8 +278,10 @@ def entries_table(
             msg_cell = escape(_left_truncate(entry.message, msg_limit))
         id_cell = _short_id(entry, length=6 if very_narrow else None)
         if very_narrow:
-            # Strip the trailing "UTC" so the 16-char date format fits.
-            date_cell = format_dt(entry.created_at)[:16]
+            # Strip the trailing "UTC" so the shortened date format fits
+            # (16 chars = "YYYY-MM-DD HH:MM"; 10 = "YYYY-MM-DD" on
+            # ultra-narrow terminals).
+            date_cell = format_dt(entry.created_at)[:date_len]
         else:
             date_cell = format_dt(entry.created_at)
         if narrow:

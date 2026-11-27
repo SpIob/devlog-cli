@@ -519,6 +519,32 @@ def test_config_edit_empty_buffer_resets_to_defaults(runner, monkeypatch):
     assert get.output.strip() == "2"
 
 
+def test_config_get_non_integer_env_value_degrades_cleanly(runner, monkeypatch):
+    """`DEVLOG_WATCH_INTERVAL=abc config get watch_interval` must not
+    crash with a raw ValueError traceback — env vars are user-supplied
+    strings, so a bad int degrades to the configured/default value.
+    """
+    from devlog import _config
+
+    monkeypatch.setenv("DEVLOG_WATCH_INTERVAL", "abc")
+    # Direct helper: falls back to the config value (default 2).
+    assert _config.get_config_value("watch_interval") == 2
+
+    # A config-stored value wins over the broken env value.
+    _config.set_config_value("watch_interval", 9)
+    try:
+        assert _config.get_config_value("watch_interval") == 9
+    finally:
+        _config.unset_config_value("watch_interval")
+
+    # CLI path: no traceback, exit 0.
+    result = runner.invoke(
+        main, ["config", "get", "watch_interval"], env={"DEVLOG_WATCH_INTERVAL": "abc"}
+    )
+    assert result.exit_code == 0, result.output
+    assert "Traceback" not in result.output
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="uses a #!/bin/sh editor wrapper")
 def test_config_edit_with_editor_arguments(runner, monkeypatch, tmp_path):
     """An $EDITOR value with arguments (e.g. `code -w`) now works.

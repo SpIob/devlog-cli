@@ -64,6 +64,29 @@ def _resolve_entry_or_error(entries: list, entry_id: str):
     return None
 
 
+def _checked_tool_tags(tags: list[str]) -> list[str]:
+    """Validate a tool-provided tag list with the CLI's storage rules.
+
+    Mirrors the write-path validator (``_tagops._validate_tags``):
+    per-tag charset/length via ``_is_valid_tag``, duplicates collapse,
+    and at most ``MAX_TAGS`` distinct tags per entry — the same
+    invariants ``add -t`` / ``edit -t`` enforce. Raises ``ValueError``
+    so the caller surfaces an isError result.
+    """
+    from devlog import _tagops
+
+    for tag in tags:
+        if not _tagops._is_valid_tag(tag):
+            raise ValueError(
+                f"Invalid tag '{tag}': must match {_tagops.TAG_RE.pattern} "
+                f"(max {_tagops.MAX_TAG_LENGTH} chars)"
+            )
+    deduped = list(dict.fromkeys(tags))
+    if len(deduped) > _tagops.MAX_TAGS:
+        raise ValueError(f"Maximum {_tagops.MAX_TAGS} tags per entry. You provided {len(deduped)}.")
+    return deduped
+
+
 def _tool_list_entries(arguments: dict) -> str:
     from devlog import _filter, storage
 
@@ -120,19 +143,12 @@ def _tool_add_entry(arguments: dict) -> str:
     if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
         raise ValueError("'tags' must be a list of strings")
 
-    from devlog import _tagops
-
-    for tag in tags:
-        if not _tagops._is_valid_tag(tag):
-            raise ValueError(
-                f"Invalid tag '{tag}': must match {_tagops.TAG_RE.pattern} "
-                f"(max {_tagops.MAX_TAG_LENGTH} chars)"
-            )
+    tags = _checked_tool_tags(tags)
 
     entry = Entry(
         id=str(uuid.uuid4()),
         message=message,
-        tags=list(tags),
+        tags=tags,
         created_at=datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
     storage.add_entry(entry)
@@ -189,7 +205,7 @@ def _tool_get_entry(arguments: dict) -> str:
 
 
 def _tool_edit_entry(arguments: dict) -> str:
-    from devlog import _tagops, storage
+    from devlog import storage
 
     entry_id = arguments.get("id")
     if not isinstance(entry_id, str) or not entry_id:
@@ -210,13 +226,7 @@ def _tool_edit_entry(arguments: dict) -> str:
     if tags is not None:
         if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
             raise ValueError("'tags' must be a list of strings")
-        for tag in tags:
-            if not _tagops._is_valid_tag(tag):
-                raise ValueError(
-                    f"Invalid tag '{tag}': must match {_tagops.TAG_RE.pattern} "
-                    f"(max {_tagops.MAX_TAG_LENGTH} chars)"
-                )
-        entry.tags = tags
+        entry.tags = _checked_tool_tags(tags)
 
     from devlog.storage import utc_now_iso
 
@@ -401,7 +411,20 @@ def handle_message(message: object) -> dict | None:
         }
     method = message["method"]
     msg_id = message.get("id")
-    params = message.get("params") or {}
+    raw_params = message.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        # A truthy non-dict params (e.g. a list) is a protocol violation:
+        # answer with an error for this id instead of crashing on
+        # params.get below — the serve loop must never die.
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {
+                "code": _INVALID_REQUEST,
+                "message": "Invalid params: expected an object",
+            },
+        }
+    params = raw_params or {}
 
     if method.startswith("notifications/"):
         return None

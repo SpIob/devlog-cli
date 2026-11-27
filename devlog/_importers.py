@@ -7,6 +7,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from devlog._tagops import coerce_tag_list
+
 if TYPE_CHECKING:
     from devlog.models import Entry
 
@@ -70,7 +72,9 @@ def import_jrnl_json(path: str) -> list[Entry]:
     for item in data.get("entries", []):
         # jrnl uses "text" for message, "date" for timestamp
         message = item.get("text", "")
-        if not message:
+        if not isinstance(message, str) or not message:
+            # Non-string or empty text: skip the row rather than store
+            # a poisoned entry (message is rendered by every command).
             continue
 
         created_at = _parse_iso_timestamp(item.get("date", ""))
@@ -78,18 +82,16 @@ def import_jrnl_json(path: str) -> list[Entry]:
             # Fallback to current time
             created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        tags = item.get("tags", [])
-        if isinstance(tags, str):
-            tags = [tags]
+        tags = coerce_tag_list(item.get("tags"))
 
         # Add starred as a tag
         if item.get("starred"):
-            tags.append("starred")
+            tags = coerce_tag_list([*tags, "starred"])
 
         entry = Entry(
             id=str(uuid.uuid4()),
             message=message,
-            tags=[t.lower().replace(" ", "-") for t in tags],
+            tags=tags,
             created_at=created_at,
         )
         entries.append(entry)
@@ -119,24 +121,28 @@ def import_dayone_json(path: str) -> list[Entry]:
     entries = []
     for item in data.get("entries", []):
         message = item.get("text", "")
-        if not message:
+        if not isinstance(message, str) or not message:
+            # Non-string or empty text: skip the row rather than store
+            # a poisoned entry (message is rendered by every command).
             continue
 
         created_at = _parse_iso_timestamp(item.get("creationDate", ""))
         if not created_at:
             created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        tags = item.get("tags", [])
-        if isinstance(tags, str):
-            tags = [tags]
+        tags = coerce_tag_list(item.get("tags"))
 
-        # Use Day One UUID if available, otherwise generate new
-        entry_id = item.get("uuid", str(uuid.uuid4()))
+        # Use Day One UUID if available, otherwise generate new. Day One
+        # exports use uppercase UUIDs, but the documented entry-id
+        # contract is lowercase — an uppercase id would be unreachable
+        # via show/edit/delete (prefix lookup is case-sensitive on the
+        # stored side).
+        entry_id = str(item.get("uuid") or uuid.uuid4()).strip().lower()
 
         entry = Entry(
             id=entry_id,
             message=message,
-            tags=[t.lower().replace(" ", "-") for t in tags],
+            tags=tags,
             created_at=created_at,
         )
         entries.append(entry)
@@ -167,7 +173,10 @@ def import_generic_json(path: str) -> list[Entry]:
     entries = []
     for item in data.get("entries", []):
         message = item.get("message", "")
-        if not message:
+        if not isinstance(message, str) or not message:
+            # Non-string or empty message: skip the row rather than
+            # store a poisoned entry (message is rendered by every
+            # command).
             continue
 
         created_at = item.get("created_at")
@@ -176,11 +185,11 @@ def import_generic_json(path: str) -> list[Entry]:
         else:
             created_at = _parse_iso_timestamp(created_at) or created_at
 
-        tags = item.get("tags", [])
-        if isinstance(tags, str):
-            tags = [tags]
+        tags = coerce_tag_list(item.get("tags"))
 
-        entry_id = item.get("id", str(uuid.uuid4()))
+        # Normalise the source id to the lowercase contract (and never
+        # store a non-string id); fall back to a fresh uuid.
+        entry_id = str(item.get("id") or uuid.uuid4()).strip().lower()
         updated_at = item.get("updated_at")
         if updated_at:
             updated_at = _parse_iso_timestamp(updated_at) or updated_at
@@ -188,7 +197,7 @@ def import_generic_json(path: str) -> list[Entry]:
         entry = Entry(
             id=entry_id,
             message=message,
-            tags=[t.lower().replace(" ", "-") for t in tags],
+            tags=tags,
             created_at=created_at,
             updated_at=updated_at,
         )

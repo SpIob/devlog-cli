@@ -1,5 +1,7 @@
 """Tests for the `devlog --interactive` REPL."""
 
+from datetime import datetime, timedelta, timezone
+
 from click.testing import CliRunner
 
 from devlog import storage
@@ -138,3 +140,76 @@ def test_interactive_failed_command_prints_error_panel(monkeypatch, tmp_path):
     assert "failed" in result.output
     # The original Click usage text must still appear below the panel.
     assert "Usage" in result.output or "No such command" in result.output
+
+
+def test_interactive_aliases_dispatch_to_real_commands(data_dir, monkeypatch, seed_entry, utc_iso):
+    """REPL aliases l/s/w/y must dispatch to list/search/week/yesterday.
+
+    Regression: ``_print_repl_help`` advertised these aliases, but the
+    dispatch loop only special-cased h/help/? and q/quit/exit — every
+    alias fell through to the Click group and failed with
+    'No such command'.
+    """
+    monkeypatch.setenv("DEVLOG_INTERACTIVE_FORCE", "1")
+
+    now = datetime.now(tz=timezone.utc)
+    seed_entry("e1", "alpha bravo echo", tags=["replalias"])
+    seed_entry("e2", "gamma delta foxtrot", utc_iso(now - timedelta(days=1)))
+
+    from rich import prompt as _rp
+
+    cases = [
+        ("l -t replalias", "alpha bravo echo"),
+        ("s alpha", "alpha bravo echo"),
+        ("w", "alpha bravo echo"),
+        ("y", "gamma delta foxtrot"),
+    ]
+    for line, expected in cases:
+        responses = iter([line, "q"])
+        monkeypatch.setattr(_rp.Prompt, "ask", lambda *a, **kw: next(responses))
+
+        result = CliRunner().invoke(main, ["--interactive"])
+        assert result.exit_code == 0
+        assert "No such command" not in result.output, f"alias {line!r} not dispatched"
+        assert "✘" not in result.output, f"alias {line!r} failed: {result.output!r}"
+        assert expected in result.output, f"alias {line!r} missing {expected!r}"
+
+
+def test_interactive_add_unquoted_multi_word_message(data_dir, monkeypatch):
+    """An unquoted multi-word `add` message must become ONE argv token.
+
+    Regression: the dispatch passed every shlex-split word as a separate
+    argv entry, so Click's single-value MESSAGE rejected the extras with
+    'Got unexpected extra arguments'.
+    """
+    monkeypatch.setenv("DEVLOG_INTERACTIVE_FORCE", "1")
+
+    from rich import prompt as _rp
+
+    responses = iter(["add multi word repl note -t uno -t dos", "q"])
+    monkeypatch.setattr(_rp.Prompt, "ask", lambda *a, **kw: next(responses))
+
+    result = CliRunner().invoke(main, ["--interactive"])
+    assert result.exit_code == 0
+    assert "Got unexpected extra arguments" not in result.output
+    assert "✘" not in result.output
+    entries = storage.load_entries()
+    assert len(entries) == 1
+    assert entries[0].message == "multi word repl note"
+    assert entries[0].tags == ["uno", "dos"]
+
+
+def test_interactive_add_flags_only_keeps_click_validation(data_dir, monkeypatch):
+    """`add -t tag` without a message still surfaces Click's error, and
+    the flag boundary must not swallow the '-t' flag into the message."""
+    monkeypatch.setenv("DEVLOG_INTERACTIVE_FORCE", "1")
+
+    from rich import prompt as _rp
+
+    responses = iter(["add -t orphan", "q"])
+    monkeypatch.setattr(_rp.Prompt, "ask", lambda *a, **kw: next(responses))
+
+    result = CliRunner().invoke(main, ["--interactive"])
+    assert result.exit_code == 0  # the REPL itself does not exit
+    assert "✘" in result.output  # failure surfaced as the error panel
+    assert storage.load_entries() == []

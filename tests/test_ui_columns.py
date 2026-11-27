@@ -463,3 +463,29 @@ def test_narrow_terminal_warning_fires(monkeypatch, fixed_terminal_width):
         assert "Tags" in err_out
     finally:
         ui.err_console = saved_err
+
+
+@pytest.mark.parametrize("width", [40, 50, 58])
+def test_very_narrow_terminal_keeps_id_visible(width, monkeypatch, fixed_terminal_width):
+    """Below the 59-col natural table width, the message column must
+    shrink instead of letting Rich crush the ID column to nothing.
+
+    Regression: the message floor (27) was protected unconditionally, so
+    the table's natural width stayed 59 cols; Rich then squeezed the
+    declared widths and the 6-char short id — the handle users need for
+    `devlog show <id>` — vanished entirely.
+    """
+    ui.console = Console(no_color=True, width=width, force_terminal=True)
+    e = _make_entry(entry_id="7cfe48d5-d244-4db5-8274-f5b6e26dfb5b")
+    rendered = _render([e], total=1)
+    assert "7cfe48" in rendered, f"short id missing at {width} cols:\n{rendered}"
+
+
+def test_ultra_narrow_terminal_shortens_date_before_id(monkeypatch, fixed_terminal_width):
+    """At 30 cols even a 1-char message doesn't fit; the date shortens
+    to YYYY-MM-DD first so the id still survives."""
+    ui.console = Console(no_color=True, width=30, force_terminal=True)
+    e = _make_entry(entry_id="7cfe48d5-d244-4db5-8274-f5b6e26dfb5b")
+    rendered = _render([e], total=1)
+    assert "7cfe48" in rendered, f"short id missing at 30 cols:\n{rendered}"
+    assert "2025-05-11" in rendered

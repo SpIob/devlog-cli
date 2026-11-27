@@ -432,6 +432,16 @@ def view_save(
     if sort:
         filters["sort"] = sort
 
+    if not filters and not description:
+        # An empty view can never be listed or run (list_views drops
+        # rows with no filter keys), so accepting the save would print
+        # success and then make the view permanently unfindable.
+        ui.print_error(
+            "Cannot save an empty view: pass at least one filter flag "
+            "(-t/--since/--until/-n/--sort) or --description."
+        )
+        sys.exit(1)
+
     errors = validate_view_dict(filters)
     if errors:
         for e in errors:
@@ -489,6 +499,11 @@ def view_run(name: str, limit: int | None, quiet: bool) -> None:
     from devlog._views_store import get_view
     from devlog.cli._shared import _load_entries_or_exit, _print_jsonl
 
+    if limit is not None:
+        # Same contract as list/tail/today: a non-positive limit is a
+        # usage error, not "unlimited".
+        _require_positive_int("--limit", limit)
+
     view = get_view(name)
     if view is None:
         ui.print_error(f"View not found: {name}")
@@ -500,9 +515,19 @@ def view_run(name: str, limit: int | None, quiet: bool) -> None:
     view_limit = limit if limit is not None else view.get("limit", 20)
 
     all_entries = _load_entries_or_exit()
-    filtered = _filter.filter_pipeline(all_entries, tags=tags, since=since, until=until)
+    # The saved `sort` field is honoured here (filter_pipeline itself
+    # only sorts by created_at). updated_at falls back to created_at
+    # for entries that were never edited, so the sort is total.
+    filtered = _filter.filter_pipeline(all_entries, tags=tags, since=since, until=until, sort=False)
+    if view.get("sort") == "updated_at":
+        filtered.sort(key=lambda e: e.updated_at or e.created_at, reverse=True)
+    else:
+        filtered.sort(key=_BY_CREATED_AT, reverse=True)
 
-    if isinstance(view_limit, int) and view_limit > 0:
+    # A non-positive limit cannot be saved anymore (validate_view_dict
+    # rejects it); a legacy stored 0 keeps the historical "unlimited"
+    # reading rather than crashing.
+    if isinstance(view_limit, int) and not isinstance(view_limit, bool) and view_limit > 0:
         shown = filtered[:view_limit]
     else:
         shown = filtered

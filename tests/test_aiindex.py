@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from devlog import _aiindex
+from devlog import _aiindex, _ollama
 from devlog.models import Entry
 
 
@@ -53,6 +53,87 @@ class TestIndexFile:
     def test_load_wrong_shape_returns_none(self, data_dir):
         (data_dir / "embeddings.json").write_text(json.dumps({"wrong": "shape"}), encoding="utf-8")
         assert _aiindex.load_index(data_dir) is None
+
+
+class TestPoisonedEntriesPayload:
+    """Per-entry vectors must be validated, not just the top-level shape.
+
+    Regression: load_index only checked that ``entries`` was a dict, so
+    a ``null`` (or wrong-length) vector loaded fine and crashed ``ask``
+    with TypeError/ValueError — and ask() only catches OllamaError. A
+    poisoned file must be discarded (returns None -> rebuilt) instead.
+    """
+
+    def _plant(self, data_dir, entries_payload, model="nomic-embed-text"):
+        (data_dir / "embeddings.json").write_text(
+            json.dumps({"model": model, "entries": entries_payload}),
+            encoding="utf-8",
+        )
+
+    def test_null_vector_is_malformed(self, data_dir):
+        self._plant(data_dir, {"e1": None})
+        assert _aiindex.load_index(data_dir) is None
+
+    def test_non_numeric_vector_is_malformed(self, data_dir):
+        self._plant(data_dir, {"e1": ["not", "numbers"]})
+        assert _aiindex.load_index(data_dir) is None
+
+    def test_string_vector_is_malformed(self, data_dir):
+        self._plant(data_dir, {"e1": "nope"})
+        assert _aiindex.load_index(data_dir) is None
+
+    def test_empty_vector_is_malformed(self, data_dir):
+        self._plant(data_dir, {"e1": []})
+        assert _aiindex.load_index(data_dir) is None
+
+    def test_boolean_vector_is_malformed(self, data_dir):
+        # bool is an int subclass in Python but is not a stored number.
+        self._plant(data_dir, {"e1": [True, False]})
+        assert _aiindex.load_index(data_dir) is None
+
+    def test_mixed_vector_lengths_are_malformed(self, data_dir):
+        # e2's 2-dim row is malformed next to the 4-dim working reference.
+        self._plant(data_dir, {"e1": [0.1, 0.2, 0.3, 0.4], "e2": [0.5, 0.6]})
+        assert _aiindex.load_index(data_dir) is None
+
+    def test_uniform_vectors_still_load(self, data_dir):
+        # A uniform (if potentially stale) index is not rejected here:
+        # load_index has no way to know the model's true vector size.
+        self._plant(data_dir, {"e1": [0.1, 0.2], "e2": [0.3, 0.4]})
+        loaded = _aiindex.load_index(data_dir)
+        assert loaded is not None
+        assert loaded.entries["e1"] == [0.1, 0.2]
+
+    def test_null_vector_file_is_rebuilt_not_used(self, data_dir, _ollama_host):
+        self._plant(data_dir, {"e1": None})
+        entries = [_entry("e1", "Shipped the export command", "2026-10-27T09:15:00Z")]
+        idx = _aiindex.ensure_index(entries, data_dir)
+        assert isinstance(idx.entries["e1"], list)
+        assert _ollama_host.request_count == 1  # the poisoned row was re-embedded
+
+    def test_wrong_length_file_is_rebuilt_not_used(self, data_dir, _ollama_host):
+        # e1 carries a 2-dim row beside a working 4-dim reference: the
+        # whole cache is discarded and rebuilt, so ask() never sees it.
+        self._plant(data_dir, {"e1": [0.1, 0.2], "e2": [0.1, 0.2, 0.3, 0.4]})
+        entries = [
+            _entry("e1", "one", "2026-10-27T09:15:00Z"),
+            _entry("e2", "two", "2026-10-28T09:15:00Z"),
+        ]
+        idx = _aiindex.ensure_index(entries, data_dir)
+        assert all(len(v) == 4 for v in idx.entries.values())
+        ranked = _aiindex.search_entries("query", entries, idx)
+        assert {entry_id for entry_id, _score in ranked} == {"e1", "e2"}
+
+    def test_index_wrong_width_for_model_reports_ollama_error(self, data_dir, _ollama_host):
+        # A self-consistent index of the wrong width for the model cannot
+        # be detected at load time (no in-file reference). search_entries
+        # must fail with the Ollama error contract — which ask() renders
+        # as a clean panel — never a ValueError traceback from cosine.
+        index = _aiindex.EmbeddingIndex(model="nomic-embed-text", entries={"e1": [0.1, 0.2]})
+        entries = [_entry("e1", "one", "2026-10-27T09:15:00Z")]
+        with pytest.raises(_ollama.OllamaError) as excinfo:
+            _aiindex.search_entries("query", entries, index)
+        assert "vector size" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------

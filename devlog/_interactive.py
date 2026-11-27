@@ -16,6 +16,50 @@ from devlog import ui
 if TYPE_CHECKING:
     pass
 
+# Single-letter aliases advertised by ``_print_repl_help``. The dispatch
+# rewrites the head token to the real command; the remaining tokens pass
+# through unchanged (``l -t tag -n 5`` → ``list -t tag -n 5``).
+_REPL_ALIASES = {
+    "l": "list",
+    "s": "search",
+    "w": "week",
+    "y": "yesterday",
+}
+
+
+def _repl_argv(line: str) -> list[str] | None:
+    """Translate one REPL input line into the argv for the Click invocation.
+
+    Returns ``None`` for a line that splits to nothing. Two REPL-only
+    rewrites are applied on top of plain ``shlex.split``:
+
+    * An alias head (``l``/``s``/``w``/``y``) maps to the real command.
+    * ``add`` joins the leading unquoted message tokens into ONE argument
+      (Click's MESSAGE takes a single value), stopping at the first
+      flag-looking token: ``add fix the bug -t urgent`` →
+      ``add 'fix the bug' -t urgent``. Quoted messages are unaffected —
+      shlex has already collapsed them into a single token. (A message
+      that itself starts with ``-`` can only be given quoted; it then
+      sits at the flag boundary and passes through unchanged.)
+    """
+    argv = shlex.split(line)
+    if not argv:
+        return None
+    head = argv[0]
+    if head in _REPL_ALIASES:
+        argv[0] = _REPL_ALIASES[head]
+        return argv
+    if head == "add" and len(argv) > 1:
+        # First flag-looking token after 'add' bounds the message.
+        boundary = len(argv)
+        for i, token in enumerate(argv[1:], start=1):
+            if token.startswith("-"):
+                boundary = i
+                break
+        if boundary > 1:
+            argv = ["add", " ".join(argv[1:boundary]), *argv[boundary:]]
+    return argv
+
 
 def _interactive_repl(main_cli) -> None:
     """A minimal line-based REPL for browsing and quick adds.
@@ -66,9 +110,10 @@ def _interactive_repl(main_cli) -> None:
             # Use Click's standalone command invocation. `mix_stderr=False`
             # was removed in Click 8.2+; the default is `False` now.
             runner = CliRunner()
-            # Split shell-style arguments.
+            # Split shell-style arguments, then apply the REPL-only
+            # rewrites (aliases, unquoted multi-word `add` messages).
             try:
-                argv = shlex.split(line)
+                argv = _repl_argv(line)
             except ValueError as exc:
                 ui.print_error(str(exc))
                 continue

@@ -97,14 +97,23 @@ class TagQuery:
     """Parsed tag query with AND/OR/NOT logic.
 
     Attributes:
-        all_of:   All of these tags must be present (AND).
-        any_of:   At least one of these tags must be present (OR).
-        none_of:  None of these tags may be present (NOT).
+        all_of:    All of these tags must be present (AND).
+        any_of:    At least one of these tags must be present (OR) —
+            legacy flat form, honoured for direct constructions;
+            :func:`parse_tag_query` emits per-flag groups in
+            :attr:`or_groups` instead.
+        none_of:   None of these tags may be present (NOT).
+        or_groups: One frozenset per ``-t`` flag holding that flag's
+            non-NOT tags (a comma list = OR within the group). EVERY
+            group must match, so ``-t a,b -t c,d`` means
+            ``(a OR b) AND (c OR d)`` as the README documents — the
+            old flat any_of silently flattened it into one global OR.
     """
 
     all_of: frozenset[str]
     any_of: frozenset[str]
     none_of: frozenset[str]
+    or_groups: tuple[frozenset[str], ...] = ()
 
     @staticmethod
     def empty() -> TagQuery:
@@ -116,6 +125,9 @@ class TagQuery:
             return False
         if self.any_of and not (self.any_of & entry_tags):
             return False
+        for group in self.or_groups:
+            if not (group & entry_tags):
+                return False
         if self.none_of and (self.none_of & entry_tags):
             return False
         return True
@@ -126,25 +138,31 @@ def parse_tag_query(raw_tags: tuple[str, ...]) -> TagQuery:
 
     Syntax:
         - Plain tag (e.g., "bug") → AND (must have)
-        - Comma-separated (e.g., "bug,feature") → OR (any of)
+        - Comma-separated (e.g., "bug,feature") → OR (any of), *within
+          that flag*
         - Prefix "!" (e.g., "!wip") → NOT (must not have)
-        - Can mix: "-t bug -t feature,refactor -t !wip"
+        - Multiple flags AND across flags: "-t bug,feature -t wip"
+          means ``(bug OR feature) AND wip``; "-t a,b -t c,d" means
+          ``(a OR b) AND (c OR d)`` — matching the README's "Multiple
+          flags use AND logic".
 
     Args:
         raw_tags: Tuple of raw tag strings from CLI (each -t flag value).
 
     Returns:
-        TagQuery with all_of, any_of, none_of frozensets.
+        TagQuery whose ``or_groups`` carry one group per flag (all_of /
+        any_of stay empty for parsed queries; they only serve legacy
+        direct constructions).
     """
-    all_of: set[str] = set()
-    any_of: set[str] = set()
     none_of: set[str] = set()
+    or_groups: list[frozenset[str]] = []
 
     for raw in raw_tags:
         if not raw or not raw.strip():
             continue
         # Split on comma for OR groups
         parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+        group: set[str] = set()
         for part in parts:
             if part.startswith("!"):
                 tag = part[1:]
@@ -160,15 +178,15 @@ def parse_tag_query(raw_tags: tuple[str, ...]) -> TagQuery:
                         f'Tag "{part}" contains invalid characters. '
                         f"Tags are normalised to lowercase; allowed: a-z, 0-9, hyphen."
                     )
-                if len(parts) > 1:
-                    any_of.add(part)
-                else:
-                    all_of.add(part)
+                group.add(part)
+        if group:
+            or_groups.append(frozenset(group))
 
     return TagQuery(
-        all_of=frozenset(all_of),
-        any_of=frozenset(any_of),
+        all_of=frozenset(),
+        any_of=frozenset(),
         none_of=frozenset(none_of),
+        or_groups=tuple(or_groups),
     )
 
 
@@ -197,7 +215,12 @@ def _filter_by_tags(entries: list[Entry], tags: tuple[str, ...]) -> list[Entry]:
 
 def _filter_by_tag_query(entries: list[Entry], query: TagQuery) -> list[Entry]:
     """Filter entries using a parsed TagQuery (AND/OR/NOT)."""
-    if query.all_of == frozenset() and query.any_of == frozenset() and query.none_of == frozenset():
+    if (
+        query.all_of == frozenset()
+        and query.any_of == frozenset()
+        and query.none_of == frozenset()
+        and not query.or_groups
+    ):
         return entries
     out = []
     for e in entries:
@@ -281,3 +304,45 @@ def _rewrite_tag_in_entry(entry: Entry, old: str, new: str, *, now: str | None =
 def _is_valid_tag(tag: str) -> bool:
     """Check if a tag string is valid (matches TAG_RE and length)."""
     return bool(TAG_RE.fullmatch(tag)) and len(tag) <= MAX_TAG_LENGTH
+
+
+def coerce_tag_list(raw: object) -> list[str]:
+    """Coerce a tag value from an *external source* (import file, MCP
+    payload, hand-edited JSON) into the stored-tag contract.
+
+    Unlike :func:`_validate_tags` (the interactive write path, which
+    raises on bad input), this coercion is meant for bulk/external data
+    where one malformed field must not abort the whole operation:
+
+        * ``None`` / non-list values degrade to ``[]`` (a JSON
+          ``"tags": null`` previously crashed or poisoned rows).
+        * a bare string becomes a one-tag list (not its characters).
+        * non-string items are dropped.
+        * every tag is folded to the documented ``[a-z0-9-]`` charset:
+          stripped, lowercased, spaces/underscores → ``-``, remaining
+          invalid characters dropped, repeated ``-`` collapsed. Tags
+          that normalize to empty are dropped.
+        * deduplicated, capped at :data:`MAX_TAGS`.
+
+    Args:
+        raw: the raw ``tags`` value from the external payload.
+
+    Returns:
+        list[str]: tags safe to store and manageable via ``devlog tag``.
+    """
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        tag = item.strip().lower().replace(" ", "-").replace("_", "-")
+        tag = re.sub(r"[^a-z0-9-]", "", tag)
+        tag = re.sub(r"-{2,}", "-", tag).strip("-")
+        if tag and tag not in out:
+            out.append(tag)
+        if len(out) >= MAX_TAGS:
+            break
+    return out

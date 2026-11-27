@@ -208,7 +208,7 @@ def get_theme_status() -> str:
         raw = _parse_file(path)
     except tomllib.TOMLDecodeError as exc:
         return f"error: invalid TOML ({exc})"
-    except (OSError, TypeError) as exc:
+    except (OSError, TypeError, UnicodeDecodeError) as exc:
         return f"error: {exc}"
     for role in ROLES:
         if role in raw and not is_valid_style(raw[role]):
@@ -235,6 +235,8 @@ def _parse_file(path: Path) -> dict[str, str]:
     Raises:
         FileNotFoundError: the file does not exist.
         tomllib.TOMLDecodeError: the file is not valid TOML.
+        UnicodeDecodeError: the file is not valid UTF-8 (e.g. a theme
+            saved as UTF-16 by Notepad or a PowerShell redirect).
         TypeError: a palette value is not a string.
     """
     with path.open("rb") as fh:
@@ -295,7 +297,11 @@ def load_theme(warn_stream=None, *, strict: bool = False):
             warnings.append(msg)
             return dict(DEFAULT_THEME), warnings
         return dict(DEFAULT_THEME)
-    except (OSError, TypeError) as exc:
+    except (OSError, TypeError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError included: a theme saved as UTF-16 (Notepad,
+        # PowerShell redirect) must fall back to the defaults like any
+        # other broken theme file — "a broken theme must never break a
+        # working devlog invocation".
         msg = f"Warning: cannot read theme file at {path} ({exc}); using default theme."
         print(msg, file=warn_stream)
         if strict:
@@ -446,12 +452,14 @@ def _theme_template() -> str:
 def _escape_toml_basic_str(value: str) -> str:
     """Return *value* escaped for use inside a TOML basic string.
 
-    TOML basic strings (double-quoted) treat ``\\\\`` and ``\\"`` as
-    escapes; every other character is literal. Newlines, tabs, and other
-    control characters must be expressed as ``\\n`` / ``\\t`` / ``\\uXXXX``
-    rather than embedded raw. Without this escaping, a ``name`` like
-    ``"back\\\\slash"`` produces a file ``tomllib`` cannot re-parse, and
-    a *value* containing ``"`` breaks the surrounding quotes.
+    TOML basic strings treat a backslash and a double quote as
+    escapes; every other character is literal. Newlines, tabs,
+    carriage returns and every other C0 control character (0x00-0x08,
+    0x0B, 0x0C, 0x0E-0x1F) plus DEL must be written as escape
+    sequences rather than embedded raw: TOML forbids them, and a
+    --name pasted with a stray vertical tab used to write a theme.toml
+    that every later invocation failed to parse — silently discarding
+    the user's whole custom palette.
 
     Args:
         value: any string. ``None``-equivalent callers must coerce first.
@@ -459,8 +467,15 @@ def _escape_toml_basic_str(value: str) -> str:
     Returns:
         A string safe to drop between double quotes on a single line.
     """
-    out = value.replace("\\", "\\\\").replace('"', '\\"')
-    out = out.replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+    out = value.replace("\\", "\\\\")
+    out = out.replace('"', '\\"')
+    out = out.replace("\n", "\\n")
+    out = out.replace("\t", "\\t")
+    out = out.replace("\r", "\\r")
+    # TOML forbids every other raw C0 control character (0x00-0x08,
+    # 0x0B, 0x0C, 0x0E-0x1F) and DEL — escape them so the produced
+    # file always re-parses.
+    out = "".join(ch if ord(ch) > 0x1F and ch != "\x7f" else f"\\u{ord(ch):04X}" for ch in out)
     return out
 
 
@@ -672,18 +687,38 @@ def list_builtin_themes() -> list[str]:
 def get_builtin_theme_path(name: str) -> Path:
     """Return the on-disk path of the bundled theme *name*.
 
+    On a regular install (source checkout, wheel, editable) the builtins
+    live as real files and their path is returned directly. On a
+    zip-based install ``importlib.resources.as_file`` extracts into a
+    *temporary* directory that is deleted when its context exits — a
+    path escaped from that context is dead on arrival (``theme builtins``
+    / ``theme use`` / ``theme create --from`` all crashed with
+    FileNotFoundError there). In that case the theme is copied to a
+    persistent cache under the data dir and the cache path is returned.
+
     Raises:
         ThemeNotFoundError: no builtin with that name exists.
     """
     entry = _builtins_dir() / f"{name}.toml"
     if not entry.is_file():
         raise ThemeNotFoundError(name)
-    # Materialize to a real path so callers (and shutil.copy2) can
-    # treat it like any other file.
-    from importlib.resources import as_file
 
-    with as_file(entry) as materialized:
-        return Path(materialized)
+    root = _builtins_dir()
+    if isinstance(root, Path):
+        # Real filesystem package — the path is stable.
+        candidate = root / f"{name}.toml"
+        if candidate.is_file():
+            return candidate
+
+    # Zip/frozen install: materialize to a persistent cache copy so the
+    # returned path outlives this call.
+    from devlog.storage import get_data_dir
+
+    cache_dir = get_data_dir() / "theme-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest = cache_dir / f"{name}.toml"
+    dest.write_bytes(entry.read_bytes())
+    return dest
 
 
 def load_builtin_theme(name: str) -> dict[str, str]:

@@ -154,6 +154,29 @@ def test_git_sync_commit_failure(runner, git_repo):
     assert "git commit failed" in out
 
 
+def test_git_sync_noop_is_idempotent(runner, git_repo):
+    """Regression: the untracked <store>.lock sidecar defeated the
+    nothing-to-commit detection. The second sync staged nothing, git
+    printed "nothing added to commit" on STDOUT (which the stderr-only
+    check missed), and sync reported a bogus failure with exit 1. A
+    no-op sync must be a clean "No changes to commit" instead.
+    """
+    (git_repo / "journal.txt").write_text("entry\n")
+    first = runner.invoke(main, ["git", "sync", "-m", "journal sync"])
+    assert first.exit_code == 0, first.output
+
+    # Any devlog write leaves the lock sidecar behind, untracked.
+    (git_repo / "entries.json.lock").write_text("")
+
+    second = runner.invoke(main, ["git", "sync", "-m", "no-op sync"])
+    assert second.exit_code == 0, second.output
+    out = strip_ansi(second.output)
+    assert "No changes to commit" in out
+    # And no empty commit was created.
+    log = _git(["log", "--oneline"], git_repo).stdout
+    assert "no-op sync" not in log
+
+
 # ---------------------------------------------------------------------------
 # git log
 # ---------------------------------------------------------------------------

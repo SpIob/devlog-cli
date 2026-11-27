@@ -10,6 +10,7 @@ from devlog import ui
 from devlog._templates import (
     BUILTIN_TEMPLATES,
     Template,
+    coerce_tags,
     get_all_templates,
     get_template,
 )
@@ -190,20 +191,32 @@ def register(main) -> None:
         except json.JSONDecodeError as exc:
             ui.print_error(f"Invalid JSON: {exc}")
             sys.exit(1)
+        if not isinstance(data, dict):
+            ui.print_error("Invalid template: expected a JSON object.")
+            sys.exit(1)
 
+        # Identity is fixed: the template keeps its original name and is
+        # saved back to the file it was loaded from. Honouring a renamed
+        # `name` field here used to write a NEW file while the old one
+        # stayed behind. (The file's own name may differ from its JSON
+        # `name`, so saving must go through the recorded path.)
+        raw_vars = data.get("variables", {})
         t = Template(
-            name=data.get("name", name),
+            name=t.name,
             description=data.get("description", ""),
-            tags=[str(t) for t in data.get("tags", [])],
+            tags=coerce_tags(data.get("tags", [])),
             message=str(data.get("message", "")),
-            variables={k: str(v) for k, v in data.get("variables", {}).items()},
+            variables={k: str(v) for k, v in raw_vars.items()}
+            if isinstance(raw_vars, dict)
+            else {},
+            path=t.path,
         )
         try:
             t.save()
         except ValueError as exc:
             ui.print_error(str(exc))
             sys.exit(1)
-        console.print(ui.success_line(f"Updated template: {name}"))
+        console.print(ui.success_line(f"Updated template: {t.name}"))
 
     @template.command("delete")
     @click.argument("name")

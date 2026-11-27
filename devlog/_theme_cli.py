@@ -75,6 +75,11 @@ def register(main) -> None:
         except tomllib.TOMLDecodeError as exc:
             ui.print_error(f"Theme file is invalid TOML: {exc}")
             sys.exit(1)
+        except UnicodeDecodeError as exc:
+            # e.g. a theme saved as UTF-16 by Notepad or a PowerShell
+            # redirect — report it cleanly instead of a raw traceback.
+            ui.print_error(f"Theme file is not valid UTF-8: {exc}")
+            sys.exit(1)
         except (OSError, TypeError) as exc:
             ui.print_error(f"Cannot read theme file: {exc}")
             sys.exit(1)

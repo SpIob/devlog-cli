@@ -245,7 +245,15 @@ def restore(path: str, yes: bool, dry_run: bool, quiet: bool) -> None:
     # Reject backups whose root shape is unrecoverable (no `entries`
     # key, or `entries` is not a list). Per-row problems are tolerated
     # and reported via the same repair plan used by `devlog repair`.
-    if any(iss.kind in ("bad_root", "bad_field") for iss in issues):
+    # A missing top-level "entries" key is reported by validate_entries
+    # as kind="missing_field"/field="entries" — it is just as
+    # unrecoverable as a non-list entries value, so reject it too
+    # instead of silently treating the file as an empty backup.
+    if any(
+        iss.kind in ("bad_root", "bad_field")
+        or (iss.kind == "missing_field" and iss.field == "entries")
+        for iss in issues
+    ):
         ui.print_error("Backup file is structurally invalid; refusing to restore.")
         for iss in issues:
             ui.print_warning(f"  {iss.message}")

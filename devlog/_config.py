@@ -77,7 +77,13 @@ def get_config() -> dict[str, Any]:
 
 
 def get_config_value(key: str, default: Any = None) -> Any:
-    """Get a single config value (env var takes precedence)."""
+    """Get a single config value (env var takes precedence).
+
+    A non-integer env value for an int-typed key (e.g.
+    ``DEVLOG_WATCH_INTERVAL=abc``) degrades to the configured/default
+    value instead of leaking a raw ``ValueError`` — env vars are
+    user-supplied strings, not a crash vector.
+    """
     env_key = f"DEVLOG_{key.upper()}"
     if env_key in os.environ:
         val = os.environ[env_key]
@@ -86,8 +92,12 @@ def get_config_value(key: str, default: Any = None) -> Any:
         if spec and spec["type"] == "bool":
             return val.lower() in ("1", "true", "yes", "on")
         if spec and spec["type"] == "int":
-            return int(val)
-        return val
+            try:
+                return int(val)
+            except ValueError:
+                pass  # fall through to the config/default value
+        else:
+            return val
     cfg = get_config()
     return cfg.get(key, default)
 

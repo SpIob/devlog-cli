@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from devlog.models import Entry
@@ -51,7 +52,15 @@ def corrupt_issue(_exc: Exception) -> dict:
 
 
 def load_entries() -> list[Entry]:
-    """Load all entries from the JSON file, in insertion order."""
+    """Load all entries from the JSON file, in insertion order.
+
+    No file lock is taken here: reads see a consistent snapshot via the
+    write path's atomic ``os.replace`` (a reader keeps the old inode),
+    and the byte-range "shared" lock was real only on POSIX while
+    acting as an *exclusive* lock on Windows — it made two concurrent
+    readers fail spuriously. Cross-process write serialization is owned
+    by the ``<store>.lock`` sidecar in :func:`storage_write_lock`.
+    """
     path = get_storage_path()
 
     if not path.exists():
@@ -59,11 +68,7 @@ def load_entries() -> list[Entry]:
 
     try:
         with path.open("r", encoding="utf-8") as fh:
-            _lock_file(fh, exclusive=False)
-            try:
-                data = json.load(fh)
-            finally:
-                _unlock_file(fh)
+            data = json.load(fh)
     except PermissionError:
         raise StoragePermissionError(path, "read")
     except json.JSONDecodeError:
@@ -79,7 +84,18 @@ def load_entries() -> list[Entry]:
     if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
         raise CorruptedStorageError(path)
 
-    return [Entry.from_dict(item) for item in data["entries"]]
+    entries: list[Entry] = []
+    for item in data["entries"]:
+        try:
+            entries.append(Entry.from_dict(item))
+        except (TypeError, ValueError) as exc:
+            # Item-level garbage (a non-dict row, or a row whose
+            # identity fields are missing/non-string) is corruption
+            # just as much as a JSON syntax error — surface it through
+            # the same clean contract (panel + exit 2, doctor/repair
+            # take over) instead of leaking a raw traceback.
+            raise CorruptedStorageError(path) from exc
+    return entries
 
 
 def save_entries(entries: list[Entry]) -> None:
@@ -123,10 +139,27 @@ def save_entries(entries: list[Entry]) -> None:
             except (OSError, PermissionError):
                 pass
 
-        try:
-            os.replace(tmp_path, path)
-        except (PermissionError, OSError):
-            raise StoragePermissionError(path, "write")
+        # os.replace over a file another process holds OPEN fails with
+        # PermissionError on Windows (CPython opens without
+        # FILE_SHARE_DELETE) — i.e. any concurrent reader made `add`
+        # abort with a bogus "check file permissions" error and lose
+        # the entry. POSIX replaces over an open file atomically, so a
+        # short bounded retry closes the common race without changing
+        # the atomicity contract; exhausting it still surfaces the
+        # clean write error.
+        last_exc: PermissionError | OSError | None = None
+        for attempt in range(10):
+            try:
+                os.replace(tmp_path, path)
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+            except OSError as exc:
+                raise StoragePermissionError(path, "write") from exc
+            time.sleep(0.1 * (attempt + 1))
+        if last_exc is not None:
+            raise StoragePermissionError(path, "write") from last_exc
 
 
 def add_entry(new_entry: Entry) -> None:
@@ -223,11 +256,7 @@ def read_raw_entries() -> tuple[object, bool]:
         raise FileNotFoundError(path)
     try:
         with path.open("r", encoding="utf-8") as fh:
-            _lock_file(fh, exclusive=False)
-            try:
-                return json.load(fh), False
-            finally:
-                _unlock_file(fh)
+            return json.load(fh), False
     except PermissionError as exc:
         raise StoragePermissionError(path, "read") from exc
     except OSError as exc:

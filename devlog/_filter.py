@@ -8,6 +8,8 @@ untouched.
 
 from __future__ import annotations
 
+import click
+
 from devlog import _dates, _tagops
 from devlog.models import BY_CREATED_AT, Entry
 
@@ -37,9 +39,17 @@ def filter_pipeline(
     Returns:
         A new list of entries, post-filter (and post-sort if requested).
     """
-    # Resolve preset if provided
+    # Resolve preset if provided. The preset boundaries are LOCAL days
+    # (same convention as --since/--until via _parse_since_until and the
+    # today/on commands), so the caller's DEVLOG_TZ must be resolved
+    # here — resolve_preset defaults to UTC, which made `--preset today`
+    # silently disagree with `--since today` for non-UTC users.
     if preset:
-        since_dt, until_dt = _dates.resolve_preset(preset)
+        try:
+            tz = _dates._resolve_local_tz()
+        except ValueError as exc:
+            raise click.ClickException(f"Invalid DEVLOG_TZ: {exc}")
+        since_dt, until_dt = _dates.resolve_preset(preset, tz=tz)
         if since_dt is not None:
             since = since_dt.isoformat().replace("+00:00", "Z")
         if until_dt is not None:

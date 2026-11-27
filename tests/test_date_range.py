@@ -391,3 +391,95 @@ def test_export_since(tmp_path, data_dir, seed_entry, utc_iso, runner):
     body = out_path.read_text(encoding="utf-8")
     assert "new export" in body
     assert "old export" not in body
+
+
+# ---------------------------------------------------------------------------
+# Regressions: --preset honours DEVLOG_TZ; `on` rejects impossible dates
+# ---------------------------------------------------------------------------
+
+
+def test_filter_pipeline_preset_resolves_local_tz(monkeypatch):
+    """``filter_pipeline`` must pass the caller's DEVLOG_TZ zone into
+    ``resolve_preset`` — preset boundaries are LOCAL days, the same
+    convention as --since/--until.
+
+    Regression: resolve_preset was called without tz, so every --preset
+    computed UTC day bounds and `list --preset today` silently
+    disagreed with `list --since today` for non-UTC users.
+    """
+    from devlog import _dates
+    from devlog import _filter as filter_mod
+
+    monkeypatch.setenv("DEVLOG_TZ", "Asia/Tokyo")
+    captured: dict = {}
+    orig = _dates.resolve_preset
+
+    def spy(preset, **kwargs):
+        captured["tz"] = kwargs.get("tz")
+        return orig(preset, **kwargs)
+
+    monkeypatch.setattr(_dates, "resolve_preset", spy)
+    filter_mod.filter_pipeline([], preset="today")
+    assert captured["tz"] is not None
+    assert str(captured["tz"]) == "Asia/Tokyo"
+
+
+def test_list_preset_today_matches_since_today_when_local_differs_from_utc(
+    runner, data_dir, monkeypatch
+):
+    """End-to-end: in a zone whose local date currently differs from the
+    UTC date, `list --preset today` must return the same rows as
+    `list --since today`."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    from click.testing import CliRunner
+
+    from devlog import storage
+    from devlog.models import Entry
+
+    now = datetime.now(timezone.utc)
+    # (zone, local hour) pairs whose 0X:00 local lands on a UTC date
+    # that differs from the run-time UTC date, whenever the zone's
+    # local date differs from UTC at all.
+    for name, local_hour in (("Etc/GMT+12", 3), ("Pacific/Kiritimati", 23)):
+        z = ZoneInfo(name)
+        if now.astimezone(z).date() != now.date():
+            zone, hour = name, local_hour
+            break
+    else:
+        raise AssertionError("no candidate zone differs from UTC right now")
+
+    tzinfo = ZoneInfo(zone)
+    local_today = datetime.now(tz=tzinfo).date()
+    target_local = datetime(
+        local_today.year, local_today.month, local_today.day, hour, 0, tzinfo=tzinfo
+    )
+    created_at = target_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    storage.add_entry(
+        Entry(
+            id="eeeeeeee-1111-2222-3333-444444444444",
+            message="edge entry",
+            tags=[],
+            created_at=created_at,
+        )
+    )
+
+    monkeypatch.setenv("DEVLOG_TZ", zone)
+    zrunner = CliRunner(env={"DEVLOG_DATA_DIR": str(data_dir), "DEVLOG_TZ": zone})
+    preset = zrunner.invoke(main, ["list", "--preset", "today", "-q"])
+    assert preset.exit_code == 0, preset.output
+    since = zrunner.invoke(main, ["list", "--since", "today", "-q"])
+    assert since.exit_code == 0, since.output
+    assert preset.output == since.output
+    assert "edge entry" in preset.output
+
+
+def test_on_rejects_impossible_calendar_date(runner):
+    """Regression: `devlog on 2026-02-30` leaked a raw ValueError
+    traceback (exit 1) instead of the clean error + exit 2 that
+    `on notadate` and `week --day 2026-02-30` produce."""
+    result = runner.invoke(main, ["on", "2026-02-30"])
+    assert result.exit_code == 2
+    assert "Traceback" not in result.output
+    assert "Invalid date" in result.output

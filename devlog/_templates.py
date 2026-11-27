@@ -67,6 +67,21 @@ def _list_template_files() -> list[Path]:
     return sorted(d.glob("*.json"))
 
 
+def coerce_tags(raw: Any) -> list[str]:
+    """Coerce a template file's ``tags`` value into a list of tag strings.
+
+    A bare JSON string is ONE tag (iterating it used to yield bogus
+    per-character tags like ``['b', 'u', 'g']``); a list is kept as-is
+    (per-tag validation happens when the template is used); anything
+    else (None/number/dict) means no tags.
+    """
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list):
+        return [str(t) for t in raw]
+    return []
+
+
 @dataclass
 class Template:
     name: str
@@ -74,6 +89,10 @@ class Template:
     tags: list[str]
     message: str
     variables: dict[str, str]
+    # File this template was loaded from (None when built in code). A
+    # file's JSON `name` may differ from its filename, so delete/edit
+    # must operate on THIS file rather than re-resolving by name.
+    path: Path | None = None
 
     @classmethod
     def from_file(cls, path: Path) -> Template | None:
@@ -90,9 +109,10 @@ class Template:
             return cls(
                 name=data.get("name", path.stem),
                 description=data.get("description", ""),
-                tags=[str(t) for t in data.get("tags", [])],
+                tags=coerce_tags(data.get("tags", [])),
                 message=str(data.get("message", "")),
                 variables=variables,
+                path=path,
             )
         except (json.JSONDecodeError, OSError, KeyError):
             return None
@@ -109,11 +129,19 @@ class Template:
     def save(self) -> None:
         _validate_template_name(self.name)
         _templates_dir().mkdir(parents=True, exist_ok=True)
-        path = _templates_dir() / f"{self.name}.json"
+        path = self.path if self.path is not None else _templates_dir() / f"{self.name}.json"
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(self.to_dict(), fh, indent=2, ensure_ascii=False)
 
     def delete(self) -> bool:
+        if self.path is not None:
+            # Delete the file this template was actually loaded from —
+            # its JSON `name` may differ from the filename on disk.
+            try:
+                self.path.unlink()
+                return True
+            except OSError:
+                return False
         _validate_template_name(self.name)
         path = _templates_dir() / f"{self.name}.json"
         try:
@@ -128,28 +156,50 @@ def list_templates() -> list[Template]:
 
 
 def get_template(name: str) -> Template | None:
+    """Resolve a template by the same name `template list` shows.
+
+    Matches the JSON ``name`` field first — with the same last-file-wins
+    order as :func:`get_all_templates` — falling back to the file stem
+    for files whose JSON name differs from their filename. Whatever
+    ``template list`` displays is therefore editable/deletable by that
+    same name.
+    """
     try:
         _validate_template_name(name)
     except ValueError:
         return None
-    path = _templates_dir() / f"{name}.json"
-    if not path.exists():
-        return None
-    return Template.from_file(path)
+    by_name: Template | None = None
+    by_stem: Template | None = None
+    for f in _list_template_files():
+        t = Template.from_file(f)
+        if t is None:
+            continue
+        if t.name == name:
+            by_name = t  # keep scanning: the last matching file wins
+        elif f.stem == name and by_stem is None:
+            by_stem = t
+    return by_name if by_name is not None else by_stem
 
 
 def expand_template(template: Template, values: dict[str, str]) -> tuple[str, list[str]]:
     """Expand a template with the given variable values.
 
     Returns (expanded_message, tags).
+
+    Substitution runs in a single pass over the placeholder pattern, so
+    braces inside provided values are kept verbatim and a value holding
+    ``{…}`` is never re-expanded. A placeholder that receives no value
+    expands to the empty string (optional vars), as before.
     """
-    message = template.message
-    for key, val in values.items():
-        message = message.replace(f"{{{key}}}", val)
-    # Replace any remaining {var} with empty string (optional vars)
     import re
 
-    message = re.sub(r"\{[^}]+\}", "", message)
+    def _sub(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in values:
+            return values[key]
+        return ""  # variable with no value provided (optional vars)
+
+    message = re.sub(r"\{([^}]+)\}", _sub, template.message)
     return message, template.tags
 
 

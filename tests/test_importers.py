@@ -134,7 +134,11 @@ def test_dayone_import_preserves_uuid_and_tags(tmp_path):
     )
     entries = import_dayone_json(str(f))
     assert len(entries) == 1
-    assert entries[0].id == "DAYONE-UUID-1234"
+    # The source uuid is preserved but normalised to the documented
+    # lowercase id contract — an uppercase id would be unreachable via
+    # show/edit/delete (prefix lookup is case-sensitive on the stored
+    # side).
+    assert entries[0].id == "dayone-uuid-1234"
     assert entries[0].message == "day one entry"
     # tags normalised: lowercased, spaces → hyphens
     assert entries[0].tags == ["travel", "japan"]
@@ -207,7 +211,8 @@ def test_cli_import_dayone(runner, data_dir, tmp_path):
     result = runner.invoke(main, ["import", str(f), "--format", "dayone"])
     assert result.exit_code == 0, result.output
     entries = storage.load_entries()
-    assert entries[0].id == "D1"
+    # Source uuid preserved, normalised to the lowercase id contract.
+    assert entries[0].id == "d1"
 
 
 def test_cli_import_jrnl_idempotent(runner, data_dir, tmp_path):
@@ -285,3 +290,108 @@ def test_import_payload_allows_empty_entries_list(tmp_path):
     f.write_text(json.dumps({"entries": []}))
     assert import_jrnl_json(str(f)) == []
     assert import_dayone_json(str(f)) == []
+
+
+# ---------------------------------------------------------------------------
+# Malformed external payloads: tags coercion (regressions)
+# ---------------------------------------------------------------------------
+
+
+def test_jrnl_import_tags_null_does_not_crash(tmp_path):
+    """`"tags": null` must import as no tags, not crash with TypeError.
+
+    Regression: `item.get('tags', [])` returns None when the key exists
+    with a null value, and the starred branch then crashed with
+    AttributeError on the CLI's stderr.
+    """
+    f = tmp_path / "jrnl.json"
+    f.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"date": "2024-01-15T10:30:00", "text": "x", "tags": None, "starred": False}
+                ]
+            }
+        )
+    )
+    entries = import_jrnl_json(str(f))
+    assert len(entries) == 1
+    assert entries[0].tags == []
+
+
+def test_jrnl_import_non_string_tags_dropped(tmp_path):
+    """Non-string tag items (e.g. 42) must be dropped, not crash on .lower()."""
+    f = tmp_path / "jrnl.json"
+    f.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "date": "2024-01-15T10:30:00",
+                        "text": "x",
+                        "tags": ["ok", 42],
+                        "starred": False,
+                    }
+                ]
+            }
+        )
+    )
+    entries = import_jrnl_json(str(f))
+    assert entries[0].tags == ["ok"]
+
+
+def test_jrnl_import_tags_normalised_to_tag_charset(tmp_path):
+    """Imported tags must satisfy the [a-z0-9-] contract so `devlog tag`
+    can manage them (underscore/space folded to '-', '&' dropped).
+
+    Regression: only .lower().replace(' ', '-') ran, so jrnl
+    'work_project' was stored verbatim and every `devlog tag` command
+    then refused the tag as invalid.
+    """
+    f = tmp_path / "jrnl.json"
+    f.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "date": "2024-01-17T09:00:00",
+                        "text": "x",
+                        "tags": ["work_project", "Food & Drink"],
+                        "starred": False,
+                    }
+                ]
+            }
+        )
+    )
+    entries = import_jrnl_json(str(f))
+    assert entries[0].tags == ["work-project", "food-drink"]
+
+
+def test_dayone_uppercase_uuid_import_is_reachable(runner, data_dir, tmp_path):
+    """A Day One uppercase uuid must import lowercase AND be findable
+    via `devlog show` (the whole point of preserving the uuid).
+
+    Regression: the uuid was stored verbatim; find_entry_by_id
+    lowercases only the needle, so neither case of the displayed short
+    id ever matched and the entry was unreachable.
+    """
+    f = tmp_path / "dayone.json"
+    f.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "uuid": "A1B2C3D4-1111-2222-3333-444444444444",
+                        "creationDate": "2024-02-01T08:00:00Z",
+                        "text": "day one row",
+                        "tags": [],
+                    }
+                ]
+            }
+        )
+    )
+    result = runner.invoke(main, ["import", str(f), "--format", "dayone"])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(main, ["show", "a1b2c3d4"])
+    assert result.exit_code == 0, result.output
+    assert "day one row" in result.output

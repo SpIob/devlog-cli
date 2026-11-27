@@ -9,6 +9,143 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`stats` streak/days-since for non-UTC users:** the current-streak
+  and days-since anchors now use the same LOCAL today as the rest of
+  the panel. Previously they anchored on the UTC date while being fed
+  local dates, so east of UTC the current streak read 0 and
+  `days_since_last` read -1 every morning before the UTC offset
+  elapsed, and west of UTC `days_since_last` read +1 in the evening.
+- **`import` lost concurrent writes:** both import paths now hold the
+  cross-process write lock across their whole load→dedupe→save window.
+  Previously the lock was only taken inside the save, so any `add`
+  completing while the import file was being parsed was silently
+  overwritten by the stale full replace — both commands exited 0 and
+  the entry was gone.
+- **`import` robustness:** malformed external payloads no longer crash
+  or poison the store. `tags: null` / non-string tag items (jrnl,
+  Day One, generic JSON) are coerced to the stored-tag contract
+  instead of raising `TypeError`/`AttributeError` tracebacks; a JSON
+  import row with a non-string message or an unparseable `created_at`
+  is counted as an unreadable row instead of stored (it crashed
+  `devlog tags`/`stats` later); imported ids are normalised to the
+  lowercase contract — Day One's uppercase UUIDs produced entries that
+  `show`/`edit`/`delete` could never find; imported tags are folded to
+  `[a-z0-9-]` (`work_project` → `work-project`) so every tag command
+  can manage them.
+- **Markdown round-trip:** export → import now preserves messages that
+  contain `---` or `**Tags:**` lines (previously silently truncated,
+  retagged from injected fake tag lines, and degraded to minute
+  precision) and keeps full-precision timestamps by anchoring blocks
+  on the hidden `created_at` comment.
+- **`restore`:** a JSON object without an `entries` key is rejected as
+  structurally invalid (exit 2) instead of "restoring" an empty
+  journal with exit 0 — which silently wiped the current store.
+- **`--preset` honours `DEVLOG_TZ`:** preset bounds are computed in the
+  local zone like `--since`/`--until` and the `today`/`on` commands.
+  Previously every preset used UTC day bounds, so `list --preset
+  today` silently disagreed with `list --since today` for non-UTC
+  users.
+- **`devlog on <impossible-date>`:** well-formed but impossible dates
+  (`2026-02-30`) exit 2 with the standard "Invalid date" message
+  instead of a raw `ValueError` traceback.
+- **Tag queries:** multiple `-t` flags now AND across flags as the
+  README documents — `-t linux,mac -t x86,arm` means
+  `(linux OR mac) AND (x86 OR arm)`. Previously all comma-parts were
+  flattened into one global OR, so an entry matching a single side of
+  a single group matched the whole query.
+- **Saved views:** the stored description is displayed again by
+  `view list` / `view show` (and their `--quiet` JSON) instead of
+  always showing a placeholder; a view saved with only a description
+  is listed and runnable instead of vanishing; `view run` honours the
+  saved `--sort updated_at`; `view run -n 0` / `-n -5` fail like every
+  other command instead of showing everything; `view save -n 0` is
+  rejected at save time; saving a view with no filters and no
+  description is rejected instead of printing a success lie.
+- **Corrupt store rows:** item-level garbage inside an otherwise valid
+  store (a non-dict row, a row with non-string `id`/`message`/
+  `created_at`) now surfaces through the standard corruption panel and
+  exit 2 — including corrupt `undo` snapshots — instead of a raw
+  `TypeError` traceback from every read command. A hand-edited string
+  `tags` value loads as one tag instead of its individual characters
+  (which poisoned the tag index with 1-char ghosts).
+- **SQLite backend:** a pre-write snapshot failure (e.g. a stray file
+  named `backups`) is best-effort exactly like on JSON — it used to
+  abort the journal write itself with a raw `OSError` traceback, so
+  the same store state was writable on one backend and unwritable on
+  the other.
+- **Windows:** two concurrent readers no longer fail with a spurious
+  "Cannot read … Check file permissions" (the byte-range "shared" lock
+  was actually exclusive, and guarded nothing real — reads now take no
+  store lock on any platform), and a writer racing a reader no longer
+  loses its write: `os.replace` over a file another process holds open
+  fails on Windows, so the save retries for a bounded window before
+  reporting the clean write error.
+- **`git sync` idempotency:** a no-op sync now exits 0 with "No changes
+  to commit". Previously the untracked `<store>.lock` sidecar defeated
+  the nothing-to-commit detection: nothing was staged, git printed
+  "nothing added to commit" on stdout (the stderr-only check missed
+  it), and sync reported a bogus failure with exit 1.
+- **Very narrow terminals:** below ~59 columns the message column now
+  shrinks (and below ~33 the date shortens to `YYYY-MM-DD`) instead of
+  letting Rich crush the ID column to nothing — rows used to become
+  unidentifiable exactly when space ran out.
+- **Broken theme files:** a theme saved as UTF-16 (Notepad / PowerShell
+  redirect on Windows) — or any file with undecodable bytes — now
+  falls back to the default theme with a single warning on every
+  command. Previously a raw `UnicodeDecodeError` traceback escaped and
+  bricked the entire CLI (including `devlog list` and `--version`)
+  until the file was deleted by hand.
+- **Theme meta escaping:** C0 control characters and DEL in
+  `theme create --name/--description` are `\uXXXX`-escaped, so the
+  wizard can no longer install a `theme.toml` that every later
+  invocation fails to parse (silently discarding the user's whole
+  custom palette); `theme export` output round-trips through `theme
+  set` for arbitrary meta.
+- **Bundled themes on zip installs:** `theme builtins` / `theme use` /
+  `theme create --from` work on zipapp/frozen installs — the builtin
+  path is materialized to a persistent cache copy instead of a temp
+  directory that `importlib.resources` deletes on context exit.
+- **`config get`:** a non-integer env value for an int-typed key
+  (`DEVLOG_WATCH_INTERVAL=abc`) degrades to the configured/default
+  value instead of a raw `ValueError` traceback.
+- **MCP server:** a `tools/call` with non-object `params` now returns a
+  JSON-RPC error for that request and the loop keeps answering.
+  Previously it killed the whole server process mid-session (client
+  saw EOF, later requests unanswered). MCP `add_entry`/`edit_entry`
+  now enforce the same 10-tags-per-entry cap and dedupe as the CLI
+  (rejecting with an `isError` result) instead of storing 12 tags.
+- **AI commands (Ollama):** a 200 response with a non-object JSON body
+  (`null`, `5`, `true`) raises the standard `OllamaError` panel instead
+  of a raw `TypeError`, and a connection dropped mid-response maps to
+  `OllamaUnavailable` instead of an unhandled
+  `http.client.IncompleteRead` traceback.
+- **`ask` with a corrupted embeddings cache:** an `embeddings.json`
+  containing null / non-numeric / mixed-length vectors is discarded
+  and rebuilt instead of crashing `ask` with `TypeError`/`ValueError`;
+  a cache of uniform but wrong width for the model reports the
+  standard Ollama error with a remedy hint instead of a traceback.
+- **Templates:** a JSON string `tags` value in a template file becomes
+  one tag instead of its characters; `--var` values containing braces
+  (JSON snippets, code) are preserved verbatim instead of being blanked
+  by the unfilled-placeholder cleanup; a template whose JSON `name`
+  differs from its filename is deletable/editable by the name `template
+  list` shows; `template edit` keeps the template's identity (renaming
+  the JSON `name` field no longer silently forks a second template
+  while claiming to have updated the first).
+- **REPL:** the documented `l`/`s`/`w`/`y` aliases now dispatch to
+  `list`/`search`/`week`/`yesterday` instead of "No such command", and
+  the documented unquoted multi-word form `add multi word test`
+  works — the words are joined into one message, with `-t` flags still
+  passing through.
+- **Tests:** ~90 additional regression tests across
+  `tests/test_storage_regressions.py`, `tests/test_views.py`,
+  `tests/test_templates.py`, `tests/test_import.py`,
+  `tests/test_importers.py`, `tests/test_stats_v2.py`,
+  `tests/test_themes.py`, `tests/test_tags.py`, `tests/test_git_cli.py`,
+  `tests/test_ui_columns.py`, `tests/test_date_range.py`,
+  `tests/test_backup_restore.py`, `tests/test_ollama.py`,
+  `tests/test_aiindex.py` and `tests/test_mcp_server.py` pin every fix
+  above on both storage backends.
 - **Date presets:** `--preset this-week` / `this-month` now span the
   whole current calendar week (Monday-based) / month instead of
   silently returning only today's entries, and `--preset this-year` /

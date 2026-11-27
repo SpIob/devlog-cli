@@ -32,6 +32,12 @@ class Entry:
         fields — ``id``, ``message``, ``created_at`` — remain required;
         a missing one raises ``ValueError`` naming the field.
 
+        A hand-edited ``tags`` value is coerced instead of stored
+        verbatim: a bare string becomes a one-tag list (never its
+        individual characters, which used to poison the tag index) and
+        a non-list degrades to no tags. ``doctor``/``repair`` still
+        flag the raw payload row for cleanup.
+
         Args:
             item: a dict as found in the ``entries`` array of
                 ``entries.json``.
@@ -40,7 +46,8 @@ class Entry:
             Entry: the reconstructed entry.
 
         Raises:
-            TypeError: if *item* is not a dict.
+            TypeError: if *item* is not a dict, or one of the identity
+                fields is not a string.
             ValueError: if a required field is missing (the message
                 names the first missing field).
         """
@@ -49,8 +56,14 @@ class Entry:
         missing = [k for k in ("id", "message", "created_at") if k not in item]
         if missing:
             raise ValueError(f"Entry is missing required field(s): {', '.join(missing)}")
+        for k in ("id", "message", "created_at"):
+            if not isinstance(item[k], str):
+                raise TypeError(f"Entry field {k!r} must be a string, got {type(item[k]).__name__}")
         known = {f.name for f in dataclasses.fields(cls)}
-        return cls(**{k: v for k, v in item.items() if k in known})
+        payload = {k: v for k, v in item.items() if k in known}
+        if "tags" in payload:
+            payload["tags"] = _coerce_tags(payload["tags"])
+        return cls(**payload)
 
     @property
     def short_id(self) -> str:
@@ -82,6 +95,23 @@ class Entry:
     def fingerprint(self) -> tuple[str, str]:
         """``(created_at, message)`` — the idempotency key used by ``import``."""
         return (self.created_at, self.message)
+
+
+def _coerce_tags(value: object) -> list[str]:
+    """Coerce a stored ``tags`` value to a list of strings, tolerantly.
+
+    Read-side counterpart of the write-path validator: a stored payload
+    is external data, so a malformed value must not crash every command
+    that iterates ``entry.tags``. A bare string becomes a one-element
+    list (a previous bug split it into single characters, poisoning the
+    tag index); non-list values degrade to no tags; non-string items
+    are dropped. ``doctor``/``repair`` still report the raw row.
+    """
+    if isinstance(value, str):
+        return [value] if value else []
+    if not isinstance(value, list):
+        return []
+    return [t for t in value if isinstance(t, str)]
 
 
 def _parse_iso(iso: str) -> _dt.datetime:

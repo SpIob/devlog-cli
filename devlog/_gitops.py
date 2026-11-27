@@ -199,10 +199,22 @@ def auto_commit_journal_scoped(
     if exit_code != 0:
         return False, f"git add failed: {stderr}"
 
+    # `status --porcelain` reports changes that `git add` may not stage
+    # at all — notably an untracked <store>.lock sidecar, which the
+    # exclude above skips. Detect the no-op from the index (wording- and
+    # stream-independent) instead of parsing git commit's output;
+    # otherwise a no-op second sync failed with a bogus "git commit
+    # failed:" and exit 1.
+    exit_code, _, _ = _run_git(["diff", "--cached", "--quiet", "--", scope], repo_root)
+    if exit_code == 0:
+        return True, "No changes to commit"
+
     # Commit
-    exit_code, _, stderr = _run_git(["commit", "-m", message], repo_root)
+    exit_code, stdout, stderr = _run_git(["commit", "-m", message], repo_root)
     if exit_code != 0:
-        if "nothing to commit" in (stderr or "").lower():
+        # Newer git prints "nothing added to commit" on STDOUT; older on
+        # STDERR — accept either.
+        if "nothing to commit" in f"{stdout} {stderr}".lower():
             return True, "No changes to commit"
         return False, f"git commit failed: {stderr}"
 
@@ -224,14 +236,23 @@ def auto_commit_journal(
     if not stdout.strip():
         return True, "No changes to commit"
 
-    # Add all changes
-    exit_code, _, stderr = _run_git(["add", "-A"], data_dir)
+    # Add all changes — the write-lock sidecar is ephemeral runtime
+    # state and is never committed.
+    exit_code, _, stderr = _run_git(["add", "-A", "--", ":(exclude)*.lock"], data_dir)
     if exit_code != 0:
         return False, f"git add failed: {stderr}"
 
+    # See auto_commit_journal_scoped: the porcelain check can report
+    # changes (e.g. the untracked lock sidecar) that add staged none of.
+    exit_code, _, _ = _run_git(["diff", "--cached", "--quiet"], data_dir)
+    if exit_code == 0:
+        return True, "No changes to commit"
+
     # Commit
-    exit_code, _, stderr = _run_git(["commit", "-m", message], data_dir)
+    exit_code, stdout, stderr = _run_git(["commit", "-m", message], data_dir)
     if exit_code != 0:
+        if "nothing to commit" in f"{stdout} {stderr}".lower():
+            return True, "No changes to commit"
         return False, f"git commit failed: {stderr}"
 
     return True, "Committed successfully"

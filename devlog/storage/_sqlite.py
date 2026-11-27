@@ -16,7 +16,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-from devlog.models import Entry
+from devlog.models import Entry, _coerce_tags
 from devlog.storage._base import (
     CorruptedStorageError,
     StorageError,
@@ -85,8 +85,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 
 def _row_to_entry(row: sqlite3.Row) -> Entry:
-    """Convert a SQLite row to an Entry."""
-    tags = json.loads(row["tags"]) if row["tags"] else []
+    """Convert a SQLite row to an Entry.
+
+    A hand-edited ``tags`` column is coerced like the JSON backend's
+    ``Entry.from_dict`` (a bare string becomes a one-tag list, never its
+    individual characters) so the tag index cannot be poisoned by a
+    malformed row.
+    """
+    tags = _coerce_tags(json.loads(row["tags"])) if row["tags"] else []
     return Entry(
         id=row["id"],
         message=row["message"],
@@ -222,24 +228,36 @@ def _snapshot_rows(conn: sqlite3.Connection) -> None:
     Mirror of the JSON backend's pre-write copy in ``storage.save_entries``:
     same directory, same filename convention. Pure SELECT + file write, so
     it must run inside the caller's transaction to read consistent state.
+
+    Best-effort, exactly like the JSON backend's copy: a snapshot
+    failure must never block a write. Before the guard, a filesystem
+    error under ``backups/`` (e.g. a stray *file* named ``backups``)
+    escaped as a raw OSError that aborted the journal write itself and
+    crashed the CLI with a traceback — while the identical state stayed
+    writable on the JSON backend.
     """
-    rows = conn.execute("SELECT id, message, created_at, updated_at, tags FROM entries").fetchall()
-    payload = {
-        "entries": [
-            {
-                "id": r["id"],
-                "message": r["message"],
-                "created_at": r["created_at"],
-                "updated_at": r["updated_at"],
-                "tags": json.loads(r["tags"]) if r["tags"] else [],
-            }
-            for r in rows
-        ]
-    }
-    backups_dir = get_backups_dir()
-    backups_dir.mkdir(parents=True, exist_ok=True)
-    dest = pre_write_backup_destination()
-    dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        rows = conn.execute(
+            "SELECT id, message, created_at, updated_at, tags FROM entries"
+        ).fetchall()
+        payload = {
+            "entries": [
+                {
+                    "id": r["id"],
+                    "message": r["message"],
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                    "tags": json.loads(r["tags"]) if r["tags"] else [],
+                }
+                for r in rows
+            ]
+        }
+        backups_dir = get_backups_dir()
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        dest = pre_write_backup_destination()
+        dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    except (OSError, json.JSONDecodeError):
+        return
 
 
 def add_entry(new_entry: Entry) -> None:

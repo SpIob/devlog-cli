@@ -34,6 +34,29 @@ def _index_path(data_dir: Path) -> Path:
     return data_dir / INDEX_FILE_NAME
 
 
+def _valid_entries_payload(entries: dict) -> bool:
+    """Validate every per-entry vector in a loaded ``entries`` payload.
+
+    The index is only as good as its weakest row: a ``null``, a
+    non-numeric, or a wrong-length vector would load fine but crash
+    ``ask`` with TypeError/ValueError (only OllamaError is caught
+    upstream), so any bad row marks the whole file malformed. Vectors
+    must be non-empty lists of numbers and share one length (the
+    reference is taken from the first working entry).
+    """
+    expected_len: int | None = None
+    for vector in entries.values():
+        if not isinstance(vector, list) or not vector:
+            return False
+        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in vector):
+            return False
+        if expected_len is None:
+            expected_len = len(vector)
+        elif len(vector) != expected_len:
+            return False
+    return True
+
+
 def save_index(data_dir: Path, index: EmbeddingIndex) -> None:
     """Persist *index* to ``<data_dir>/embeddings.json`` (atomic replace)."""
     import os
@@ -59,6 +82,8 @@ def load_index(data_dir: Path) -> EmbeddingIndex | None:
     model = payload.get("model")
     entries = payload.get("entries")
     if not isinstance(model, str) or not isinstance(entries, dict):
+        return None
+    if not _valid_entries_payload(entries):
         return None
     return EmbeddingIndex(model=model, entries=entries)
 
@@ -121,4 +146,14 @@ def search_entries(
 
     query_vec = _ollama.embed([query], model=index.model, host=host)[0]
     vectors = {e.id: index.entries[e.id] for e in entries if e.id in index.entries}
+    # Safety net for an index that is self-consistent but wrong for the
+    # model actually in use (load_index can only judge vectors against
+    # each other, not against the model's true output size). Without
+    # this the mismatch surfaces as a ValueError traceback from cosine
+    # similarity; the ask() CLI only catches OllamaError.
+    if any(len(vec) != len(query_vec) for vec in vectors.values()):
+        raise _ollama.OllamaError(
+            "embedding index does not match the model's vector size — "
+            "delete the embeddings.json cache to rebuild it"
+        )
     return _aiops.rank_by_query(query_vec, vectors, top=top)

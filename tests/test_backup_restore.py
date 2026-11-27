@@ -248,6 +248,21 @@ def test_restore_structural_invalid_errors(runner, tmp_path):
     assert "structurally invalid" in result.output
 
 
+def test_restore_rejects_missing_entries_key(runner, tmp_path):
+    """A JSON object WITHOUT an 'entries' key is structurally invalid.
+
+    Regression: only bad_root/bad_field were rejected, so a wrong-shaped
+    file (e.g. another tool's JSON export) fell through to the repair
+    plan's empty result and restored 'successfully' as an empty journal
+    with exit 0 — silently wiping the current store.
+    """
+    bad = tmp_path / "wrong-shape.json"
+    bad.write_text(json.dumps({"not_entries": []}), encoding="utf-8")
+    result = runner.invoke(main, ["restore", str(bad), "-y"])
+    assert result.exit_code == 2
+    assert "structurally invalid" in result.output
+
+
 @pytest.mark.skipif(
     sys.platform == "win32",
     reason="relies on POSIX chmod semantics (0o000 file stays readable on Windows)",

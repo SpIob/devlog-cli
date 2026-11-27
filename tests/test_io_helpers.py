@@ -125,7 +125,8 @@ def test_read_payload_counts_bad_rows_and_mints_missing_ids(tmp_path):
                     42,
                     # id-less but otherwise valid → uuid minted, kept
                     {"message": "no id field", "created_at": "2025-01-01T00:00:00Z", "tags": []},
-                    # unknown kwarg → Entry(**item) raises, counted unreadable
+                    # unknown extra key → tolerated (same policy as
+                    # Entry.from_dict: unknown keys are ignored), kept
                     {
                         "id": "boom",
                         "message": "extra kwarg",
@@ -145,10 +146,11 @@ def test_read_payload_counts_bad_rows_and_mints_missing_ids(tmp_path):
         encoding="utf-8",
     )
     candidates, unreadable = _io._read_import_payload(str(p), "json")
-    assert unreadable == 3  # str row, int row, unknown-kwarg row
-    assert [c.message for c in candidates] == ["no id field", "has id"]
+    assert unreadable == 2  # str row, int row
+    assert [c.message for c in candidates] == ["no id field", "extra kwarg", "has id"]
     assert candidates[0].id  # uuid minted for the id-less row
-    assert candidates[1].id == "keepme-1234"  # existing id preserved
+    assert candidates[1].id == "boom"  # source id preserved
+    assert candidates[2].id == "keepme-1234"  # existing id preserved
 
 
 # ---------------------------------------------------------------------------

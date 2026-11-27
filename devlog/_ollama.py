@@ -13,6 +13,7 @@ with ``DEVLOG_OLLAMA_HOST`` for remote/Odysseus-style setups.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
@@ -54,14 +55,29 @@ def _request(host: str, path: str, payload: dict, timeout: float) -> dict:
             body = resp.read()
     except urllib.error.HTTPError as exc:
         raise OllamaError(f"Ollama returned HTTP {exc.code} for {path}") from exc
+    except http.client.HTTPException as exc:
+        # A connection dropped mid-headers/mid-body raises http.client
+        # exceptions (IncompleteRead, BadStatusLine, ...) which are NOT
+        # OSError subclasses, so they would otherwise escape unmapped.
+        raise OllamaUnavailable(
+            f"Connection to Ollama at {host} dropped mid-response ({exc})"
+        ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise OllamaUnavailable(
             f"Cannot reach Ollama at {host} — is the server running? ({exc})"
         ) from exc
     try:
-        return json.loads(body)
+        parsed = json.loads(body)
     except json.JSONDecodeError as exc:
         raise OllamaError(f"Ollama returned malformed JSON for {path}") from exc
+    if not isinstance(parsed, dict):
+        # A 200 body of ``null``/``5``/``true`` parses to a non-dict and
+        # would crash generate()/embed() with TypeError on the key
+        # membership test — treat it as a malformed response instead.
+        raise OllamaError(
+            f"Ollama returned a malformed response for {path}: expected a JSON object"
+        )
+    return parsed
 
 
 def generate(

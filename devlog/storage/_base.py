@@ -29,14 +29,26 @@ if sys.platform == "win32":
     import msvcrt
 
     def _lock_file(fh, exclusive: bool) -> None:
-        """Lock byte 0 of the file (Windows)."""
+        """Lock byte 0 of the file (Windows).
+
+        Windows byte-range locks have no shared mode: ``LK_NBRLCK`` is
+        an exclusive, non-blocking lock, identical to ``LK_NBLCK``. A
+        "shared" read lock therefore made two concurrent readers fail
+        with a spurious permissions error (OSError → "Cannot read ...
+        Check file permissions"), while POSIX ``flock(LOCK_SH)`` lets
+        readers coexist. Reads thus take no lock on this platform: the
+        JSON write path swaps the store atomically via ``os.replace``
+        (readers keep a consistent snapshot of the old inode), and
+        cross-process WRITE serialization is owned by the
+        ``<store>.lock`` sidecar in :func:`storage_write_lock` — the
+        store-file read lock never guarded anything real.
+        """
+        if not exclusive:
+            return
         pos = fh.tell()
         fh.seek(0)
         try:
-            if exclusive:
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBRLCK, 1)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
         finally:
             fh.seek(pos)
 
@@ -462,7 +474,16 @@ def load_pre_write_backup(path: Path) -> list[Entry]:
         raise CorruptedStorageError(path) from exc
     if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
         raise CorruptedStorageError(path)
-    return [Entry.from_dict(item) for item in data["entries"]]
+    entries: list[Entry] = []
+    for item in data["entries"]:
+        try:
+            entries.append(Entry.from_dict(item))
+        except (TypeError, ValueError) as exc:
+            # Item-level garbage in a snapshot is corruption too — the
+            # same clean contract as an unreadable store, so `undo`
+            # renders a panel instead of leaking a raw TypeError.
+            raise CorruptedStorageError(path) from exc
+    return entries
 
 
 def latest_pre_write_backup() -> Path | None:
@@ -491,12 +512,24 @@ def prune_pre_write_backups(keep: int = 10) -> int:
 # ---------------------------------------------------------------------------
 
 
-def compute_streaks(dates: list) -> tuple[int, int]:
-    """Return ``(current, longest)`` consecutive-day entry streaks."""
+def compute_streaks(dates: list, today: datetime.date | None = None) -> tuple[int, int]:
+    """Return ``(current, longest)`` consecutive-day entry streaks.
+
+    Args:
+        dates: entry dates. The caller picks the date space (local or
+            UTC) — the helper only compares dates against each other.
+        today: anchor for the *current* streak, in the SAME date space
+            as *dates*. Defaults to the current UTC date; callers that
+            pass local dates (e.g. ``devlog stats``) must pass the
+            matching local today, otherwise the current streak resets
+            to 0 for every day on which the local date is ahead of the
+            UTC date (and ``days-since`` goes negative).
+    """
     if not dates:
         return 0, 0
     unique = sorted(set(dates))
-    today = datetime.now(tz=timezone.utc).date()
+    if today is None:
+        today = datetime.now(tz=timezone.utc).date()
 
     longest = 1
     run = 1
@@ -539,11 +572,21 @@ def compute_tag_cooccurrence(
     return ranked[:top]
 
 
-def compute_days_since_last(dates: list) -> int | None:
-    """Return whole days between today (UTC) and the most recent entry date."""
+def compute_days_since_last(dates: list, today: datetime.date | None = None) -> int | None:
+    """Return whole days between *today* and the most recent entry date.
+
+    Args:
+        dates: entry dates (any date space the caller picks).
+        today: anchor date in the SAME date space as *dates*.
+            Defaults to the current UTC date; callers that pass local
+            dates must pass the matching local today, otherwise the
+            result is off by one day for every day on which the local
+            date differs from the UTC date.
+    """
     if not dates:
         return None
-    today = datetime.now(tz=timezone.utc).date()
+    if today is None:
+        today = datetime.now(tz=timezone.utc).date()
     return (today - max(dates)).days
 
 

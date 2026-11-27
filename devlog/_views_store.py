@@ -30,6 +30,12 @@ if TYPE_CHECKING:
 
 VALID_FILTER_KEYS = {"tags", "since", "until", "limit", "sort"}
 
+#: Keys preserved by :func:`list_views`. ``description`` is metadata, not
+#: a filter, but it must survive the round-trip — `view list` / `view
+#: show` read it, and dropping it here made the stored description
+#: invisible even though `view save --description` wrote it.
+DISPLAY_KEYS = VALID_FILTER_KEYS | {"description"}
+
 
 def _get_views_store() -> AtomicStore:
     return AtomicStore("views.json", default={})
@@ -43,8 +49,8 @@ def list_views() -> dict[str, dict[str, Any]]:
     result = {}
     for name, filters in data.items():
         if isinstance(filters, dict):
-            # Keep only known keys
-            clean = {k: v for k, v in filters.items() if k in VALID_FILTER_KEYS}
+            # Keep only known keys (filters + description metadata)
+            clean = {k: v for k, v in filters.items() if k in DISPLAY_KEYS}
             if clean:
                 result[name] = clean
     return result
@@ -134,6 +140,11 @@ def validate_view_dict(data: dict[str, Any]) -> list[str]:
             errors.append("'tags' must be a list")
         if k == "limit" and not isinstance(v, int):
             errors.append("'limit' must be an integer")
+        if k == "limit" and isinstance(v, int) and not isinstance(v, bool) and v <= 0:
+            # A non-positive limit silently means "unlimited" downstream —
+            # reject it at save time so stored views behave predictably
+            # (legacy stored 0s are treated as unlimited by `view run`).
+            errors.append("'limit' must be a positive integer")
         if k == "sort" and v not in (True, False, "created_at", "updated_at"):
             errors.append("'sort' must be boolean or 'created_at'/'updated_at'")
     return errors

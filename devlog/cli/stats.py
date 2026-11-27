@@ -117,11 +117,15 @@ def stats(since: str | None, until: str | None, preset: str | None, quiet: bool)
 
     # Stats v2: streaks, tag co-occurrence, days-since-last. All are
     # computed from the already-parsed local dates, so they add no
-    # extra timestamp parsing on large journals.
+    # extra timestamp parsing on large journals. The streak/days-since
+    # anchor is the same LOCAL today used for the 30-day window —
+    # anchoring on UTC instead would reset the current streak to 0 and
+    # make days-since off-by-one whenever the local date differs from
+    # the UTC date (morning hours east of UTC, evening hours west).
     local_dates = [local_d for _e, local_d in valid_entries]
-    streaks = storage.compute_streaks(local_dates)
+    streaks = storage.compute_streaks(local_dates, today=ref_date)
     top_tag_pairs = storage.compute_tag_cooccurrence([e for e, _ in valid_entries])
-    days_since = storage.compute_days_since_last(local_dates)
+    days_since = storage.compute_days_since_last(local_dates, today=ref_date)
 
     if quiet:
         print(

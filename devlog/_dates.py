@@ -443,7 +443,17 @@ def _parse_on_date(
 
     # Date only: YYYY-MM-DD
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-        return datetime.datetime.strptime(raw, "%Y-%m-%d").date()
+        try:
+            return datetime.datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError as exc:
+            # Well-formed shape but not a real calendar date (e.g.
+            # 2026-02-30) — fail with the standard message instead of
+            # leaking a raw strptime ValueError traceback (the sibling
+            # _parse_date_bound does the same for --since/--until).
+            raise click.BadParameter(
+                f'Invalid date "{value}". Supported formats: '
+                '"YYYY-MM-DD", "today", "yesterday", "Nd" (N days ago).'
+            ) from exc
 
     return None
 

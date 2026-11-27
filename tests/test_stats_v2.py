@@ -178,6 +178,21 @@ def test_days_since_last_uses_max_date():
     )
 
 
+def test_streaks_anchor_follows_input_date_space():
+    """``today`` must be interpreted in the caller's date space (local vs UTC)."""
+    anchor = datetime(2026, 3, 15, tzinfo=timezone.utc).date()
+    dates = [anchor - timedelta(days=i) for i in range(3)]
+    assert storage.compute_streaks(dates, today=anchor) == (3, 3)
+    # A stale anchor one day behind shortens the current streak only.
+    assert storage.compute_streaks(dates, today=anchor - timedelta(days=1)) == (2, 3)
+
+
+def test_days_since_last_explicit_anchor():
+    anchor = datetime(2026, 3, 15, tzinfo=timezone.utc).date()
+    assert storage.compute_days_since_last([anchor], today=anchor) == 0
+    assert storage.compute_days_since_last([anchor - timedelta(days=2)], today=anchor) == 2
+
+
 # ---------------------------------------------------------------------------
 # CLI: panel
 # ---------------------------------------------------------------------------
@@ -271,3 +286,32 @@ def test_stats_quiet_json_days_since_matches_history(runner, data_dir):
     obj = first_json_obj(result.output)
     assert obj["days_since_last"] == 4
     assert obj["streaks"]["current"] == 0
+
+
+def test_stats_anchor_is_local_today_not_utc(runner, data_dir, monkeypatch):
+    """Regression: streak/days-since must anchor on the LOCAL today.
+
+    ``stats`` feeds local dates into ``compute_streaks`` /
+    ``compute_days_since_last``; anchoring on the UTC date made an
+    entry written today read as ``days_since_last != 0`` (negative
+    east of UTC, positive west) and reset the current streak to 0
+    whenever the local date ran ahead of the UTC date.
+    """
+    from datetime import date as _date
+
+    monkeypatch.setenv("DEVLOG_TZ", "Asia/Tokyo")  # +09:00, no DST
+    # Freeze the local today the command computes.
+    monkeypatch.setattr("devlog._dates.today_local_date", lambda tz: _date(2026, 3, 15))
+    # 2026-03-15 03:00 Tokyo == 2026-03-14 18:00 UTC.
+    _seed(
+        "11111111-aaaa-bbbb-cccc-111111111111",
+        "a",
+        datetime(2026, 3, 14, 18, 0, 0, tzinfo=timezone.utc),
+    )
+
+    result = runner.invoke(main, ["stats", "--quiet"], env={"DEVLOG_TZ": "Asia/Tokyo"})
+    assert result.exit_code == 0, result.output
+    obj = first_json_obj(result.output)
+    assert obj["days_since_last"] == 0
+    assert obj["streaks"]["current"] == 1
+    assert obj["streaks"]["longest"] == 1

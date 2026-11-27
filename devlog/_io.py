@@ -10,7 +10,8 @@ import sys
 import uuid
 from typing import TYPE_CHECKING
 
-from devlog import _filter, ui
+from devlog import _filter, _iso, ui
+from devlog._tagops import coerce_tag_list
 from devlog.models import Entry
 
 if TYPE_CHECKING:
@@ -94,18 +95,43 @@ def _read_import_payload(path: str, fmt: str) -> tuple[list[Entry], int]:
             if not isinstance(item, dict):
                 unreadable += 1
                 continue
-            # Mint a uuid up front when the source row is missing one.
-            # This both preserves stable ids when present AND lets
-            # `Entry(**item)` succeed on rows that omit `id`, instead
-            # of silently dropping them as "unreadable".
-            if "id" not in item or not item["id"]:
-                item = {**item, "id": str(uuid.uuid4())}
-            try:
-                e = Entry(**item)
-            except (TypeError, ValueError):
+            # Field-level validation: an import file is external input,
+            # and a row that would store a non-string message or an
+            # unparseable timestamp poisons every downstream command
+            # (tags/stats/search crash on them). Such rows are counted
+            # as unreadable instead of stored.
+            message = item.get("message")
+            if not isinstance(message, str) or not message:
                 unreadable += 1
                 continue
-            candidates.append(e)
+            created_at = item.get("created_at")
+            if not isinstance(created_at, str) or not _iso.is_valid_iso_timestamp(created_at):
+                unreadable += 1
+                continue
+            updated_at = item.get("updated_at")
+            if not isinstance(updated_at, str):
+                updated_at = None
+            # Mint a uuid when the source row is missing one; normalise
+            # a present id to the lowercase contract (an uppercase id
+            # would be unreachable via show/edit/delete).
+            src_id = item.get("id")
+            if isinstance(src_id, str) and src_id.strip():
+                entry_id = src_id.strip().lower()
+            else:
+                entry_id = str(uuid.uuid4())
+            candidates.append(
+                Entry(
+                    id=entry_id,
+                    message=message,
+                    # External payloads frequently carry "tags": null or
+                    # a bare string — coerce to the stored-tag contract
+                    # instead of storing a value that crashes `devlog
+                    # tags` or poisons the tag index.
+                    tags=coerce_tag_list(item.get("tags")),
+                    created_at=created_at,
+                    updated_at=updated_at,
+                )
+            )
         return candidates, unreadable
 
     return _parse_markdown_export(content), 0
@@ -198,44 +224,64 @@ def _parse_markdown_export(content: str) -> list[Entry]:
     matches = list(heading_re.finditer(content))
     for i, m in enumerate(matches):
         date_str, short_id = m.group(1), m.group(2)
-        # Body runs from end-of-heading to next separator or next heading
+        # The block runs from end-of-heading to the next heading (or
+        # EOF). It is NOT cut at the first `---`: a message may itself
+        # contain a `---` line, and the exporter's trailing separator
+        # always sits after the created_at comment, so anchoring on the
+        # comment (when present) keeps such messages intact.
         body_start = m.end()
         next_boundary = len(content)
         for j in range(i + 1, len(matches)):
             next_boundary = matches[j].start()
             break
-        # Also look for the closest separator after body_start
-        sep = sep_re.search(content, body_start)
-        if sep and sep.start() < next_boundary:
-            next_boundary = sep.start()
-        block = content[body_start:next_boundary].strip()
-
-        # Extract tags line and message
-        tags_match = tags_re.search(block)
-        if tags_match:
-            tags_raw = tags_match.group(1)
-            if tags_raw.lower() in ("(none)", "none", ""):
-                tags = []
-            else:
-                tags = [t.strip().lower() for t in tags_raw.split(",") if t.strip()]
-            message = block[: tags_match.start()].strip()
-        else:
-            tags = []
-            message = block
+        block = content[body_start:next_boundary]
 
         # Prefer the full-precision timestamp from the hidden comment
         # line (the round-trip-safe form). Fall back to the heading's
         # minute precision for older exports that lack the comment.
-        created_at_match = created_at_re.search(block)
-        if created_at_match and _re.fullmatch(
-            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", created_at_match.group(1)
-        ):
-            created_at = created_at_match.group(1)
+        comment_matches = list(created_at_re.finditer(block))
+        if comment_matches:
+            # The exporter emits exactly one comment per block, after
+            # the message; take the last so a comment-lookalike inside
+            # the message body cannot hijack the timestamp.
+            last_comment = comment_matches[-1]
+            block_body = block[: last_comment.start()]
+            if _re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", last_comment.group(1)):
+                created_at = last_comment.group(1)
+            else:
+                created_at = None  # malformed comment → heading fallback below
         else:
+            # Legacy export without the comment: the first `---` line
+            # is the block terminator (best available boundary) — keep
+            # the pre-comment parser behaviour for those files.
+            sep = sep_re.search(block)
+            block_body = block[: sep.start()] if sep else block
+            created_at = None
+        if created_at is None:
             # Heading only carries minute precision; seconds default to 00.
             # Strip "UTC" first, then convert the remaining space to "T".
             no_tz = date_str.replace("UTC", "").strip()
             created_at = no_tz.replace(" ", "T") + ":00Z"
+
+        # Extract the tags line and message. The exporter writes the
+        # `**Tags:**` line after the message and immediately before the
+        # created_at comment, so the STRUCTURAL tags line is the last
+        # one in the body that is followed by nothing but blank lines.
+        # A `**Tags:** …` line deeper inside the message stays part of
+        # the message.
+        tags_matches = list(tags_re.finditer(block_body))
+        tags: list[str] = []
+        message = block_body.strip()
+        for tm in reversed(tags_matches):
+            if block_body[tm.end() :].strip():
+                continue  # text follows → this line belongs to the message
+            tags_raw = tm.group(1)
+            if tags_raw.lower() in ("(none)", "none", ""):
+                tags = []
+            else:
+                tags = [t.strip().lower() for t in tags_raw.split(",") if t.strip()]
+            message = block_body[: tm.start()].strip()
+            break
 
         entries.append(
             Entry(
@@ -276,27 +322,28 @@ def import_cmd(path: str, fmt: str, dry_run: bool, quiet: bool) -> None:
     try:
         from devlog import storage
 
-        existing = storage.load_entries()
+        if dry_run:
+            # Read-only path: no write lock needed.
+            existing = storage.load_entries()
+            to_add, skipped = _dedup_against_existing(candidates, existing)
+            if not quiet:
+                _emit_import_summary(len(to_add), skipped, unreadable_rows, dry_run=True)
+            return
+
+        # Write path: hold the cross-process write lock across the whole
+        # read-modify-write (load → dedup → save). The lock inside
+        # save_entries alone leaves a window in which a concurrent
+        # `add` commits and is then silently overwritten by this stale
+        # full replace.
+        with storage.storage_write_lock(storage.get_store_path()):
+            existing = storage.load_entries()
+            to_add, skipped = _dedup_against_existing(candidates, existing)
+            if to_add:
+                existing.extend(to_add)
+                storage.save_entries(existing)
     except Exception as exc:
         ui.print_error(str(exc))
         sys.exit(2)
-
-    to_add, skipped = _dedup_against_existing(candidates, existing)
-
-    if dry_run:
-        if not quiet:
-            _emit_import_summary(len(to_add), skipped, unreadable_rows, dry_run=True)
-        return
-
-    if to_add:
-        try:
-            from devlog import storage
-
-            existing.extend(to_add)
-            storage.save_entries(existing)
-        except Exception as exc:
-            ui.print_error(str(exc))
-            sys.exit(2)
 
     if not quiet:
         if to_add:

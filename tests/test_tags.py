@@ -145,3 +145,53 @@ def test_tags_invalid_limit(runner):
 def test_tags_invalid_sort(runner):
     result = runner.invoke(main, ["tags", "--sort", "bogus"])
     assert result.exit_code == 2  # click's UsageError for bad choice
+
+
+# ---------------------------------------------------------------------------
+# Tag query semantics: multiple -t flags AND across flags (regression)
+# ---------------------------------------------------------------------------
+
+
+def test_multiple_tag_flags_and_across_or_groups(runner, data_dir):
+    """`-t linux,mac -t x86,arm` must mean ``(linux OR mac) AND
+    (x86 OR arm)`` — the README documents AND logic across flags.
+
+    Regression: the comma-parts of every flag were flattened into ONE
+    global OR set, so an entry matching a single side of a single group
+    matched the whole query.
+    """
+    from devlog import storage
+    from devlog._time import utc_now_iso
+    from devlog.models import Entry
+
+    for entry_id, message, tags in (
+        ("11111111-1111-4111-8111-000000000001", "o1", ["linux"]),
+        ("11111111-1111-4111-8111-000000000002", "o2", ["linux", "x86"]),
+        ("11111111-1111-4111-8111-000000000003", "o3", ["mac"]),
+    ):
+        storage.add_entry(Entry(id=entry_id, message=message, tags=tags, created_at=utc_now_iso()))
+
+    result = runner.invoke(main, ["list", "--all", "-t", "linux,mac", "-t", "x86,arm", "--quiet"])
+    assert result.exit_code == 0, result.output
+    messages = [json.loads(line)["message"] for line in result.output.splitlines() if line.strip()]
+    # Only o2 (linux+x86) satisfies (linux OR mac) AND (x86 OR arm).
+    assert messages == ["o2"]
+
+
+def test_single_tag_flag_still_ands_with_comma_flag(runner, data_dir):
+    """`-t linux -t x86,arm` means ``linux AND (x86 OR arm)``."""
+    from devlog import storage
+    from devlog._time import utc_now_iso
+    from devlog.models import Entry
+
+    for entry_id, message, tags in (
+        ("11111111-1111-4111-8111-000000000011", "p1", ["linux"]),
+        ("11111111-1111-4111-8111-000000000012", "p2", ["linux", "arm"]),
+        ("11111111-1111-4111-8111-000000000013", "p3", ["arm"]),
+    ):
+        storage.add_entry(Entry(id=entry_id, message=message, tags=tags, created_at=utc_now_iso()))
+
+    result = runner.invoke(main, ["list", "--all", "-t", "linux", "-t", "x86,arm", "--quiet"])
+    assert result.exit_code == 0, result.output
+    messages = [json.loads(line)["message"] for line in result.output.splitlines() if line.strip()]
+    assert messages == ["p2"]

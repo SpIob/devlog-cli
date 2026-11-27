@@ -73,6 +73,55 @@ class TestProtocol:
         assert response["error"]["code"] == -32603
 
 
+class TestMalformedParams:
+    """Regression: tools/call with a truthy non-dict params (e.g. [1, 2])
+    raised AttributeError inside handle_message and killed the whole
+    serve loop — the client saw EOF and a later ping was never answered.
+    Non-dict params must produce a JSON-RPC error response for that id
+    (the file's invalid-request code, -32603) and keep the loop alive.
+    """
+
+    def test_list_params_return_error_response(self):
+        response = _mcp_server.handle_message(_rpc("tools/call", [1, 2]))
+        assert response is not None
+        assert response["error"]["code"] == -32603
+        assert "params" in response["error"]["message"].lower()
+
+    def test_string_params_return_error_response(self):
+        response = _mcp_server.handle_message(_rpc("tools/call", "nope"))
+        assert response["error"]["code"] == -32603
+
+    def test_non_dict_params_guard_is_protocol_level(self):
+        # Not tools/call-specific: any method with non-object params.
+        response = _mcp_server.handle_message(_rpc("ping", [1, 2]))
+        assert response["error"]["code"] == -32603
+
+    def test_missing_params_still_behaves_as_empty_object(self):
+        # params absent -> {} -> unknown-tool error (pre-existing behavior).
+        response = _mcp_server.handle_message(_rpc("tools/call"))
+        assert response["result"]["isError"] is True
+
+    def test_server_loop_survives_bad_params_and_answers_ping(self, monkeypatch, seed_entry):
+        seed_entry("e1", "hello world", "2026-10-27T09:15:00Z")
+        lines = "\n".join(
+            [
+                json.dumps(_rpc("tools/call", [1, 2], 1)),
+                json.dumps(_rpc("ping", msg_id=2)),
+            ]
+        )
+        fake_in = io.StringIO(lines + "\n")
+        fake_out = io.StringIO()
+        monkeypatch.setattr(_mcp_server.sys, "stdin", fake_in)
+        monkeypatch.setattr(_mcp_server.sys, "stdout", fake_out)
+
+        _mcp_server.serve()
+
+        outputs = [json.loads(line) for line in fake_out.getvalue().splitlines() if line.strip()]
+        assert len(outputs) == 2  # both requests answered; the loop did not die
+        assert outputs[0]["error"]["code"] == -32603
+        assert outputs[1]["result"] == {}
+
+
 # ---------------------------------------------------------------------------
 # tools/list
 # ---------------------------------------------------------------------------
@@ -187,6 +236,55 @@ class TestUnknownTool:
     def test_unknown_tool_name_reports_tool_error(self):
         response = _mcp_server.handle_message(_call_tool("nope"))
         assert response["result"]["isError"] is True
+
+
+class TestTagLimitsMatchCli:
+    """Regression: add_entry/edit_entry checked the per-tag charset but
+    never deduped nor enforced MAX_TAGS, so MCP writes could store 11+
+    tags (or duplicates) that the CLI write path (``_tagops``.
+    ``_validate_tags``) rejects."""
+
+    def _many_tags(self, n):
+        return [f"tag{i}" for i in range(n)]
+
+    def test_add_entry_rejects_more_than_ten_tags(self):
+        response = _mcp_server.handle_message(
+            _call_tool("add_entry", {"message": "x", "tags": self._many_tags(11)})
+        )
+        assert response["result"]["isError"] is True
+        assert "Maximum 10 tags" in _result_text(response)
+        assert storage.load_entries() == []  # nothing was stored
+
+    def test_add_entry_accepts_exactly_ten_tags(self):
+        response = _mcp_server.handle_message(
+            _call_tool("add_entry", {"message": "x", "tags": self._many_tags(10)})
+        )
+        assert "error" not in response
+        assert len(storage.load_entries()[0].tags) == 10
+
+    def test_add_entry_dedupes_tags(self):
+        response = _mcp_server.handle_message(
+            _call_tool("add_entry", {"message": "x", "tags": ["dup", "dup", "other"]})
+        )
+        assert "error" not in response
+        assert storage.load_entries()[0].tags == ["dup", "other"]
+
+    def test_edit_entry_rejects_more_than_ten_tags(self, seed_entry):
+        seed_entry("e1", "original", "2026-10-27T09:15:00Z", ["keep"])
+        response = _mcp_server.handle_message(
+            _call_tool("edit_entry", {"id": "e1", "tags": self._many_tags(11)})
+        )
+        assert response["result"]["isError"] is True
+        assert "Maximum 10 tags" in _result_text(response)
+        assert storage.load_entries()[0].tags == ["keep"]  # unchanged
+
+    def test_edit_entry_dedupes_tags(self, seed_entry):
+        seed_entry("e1", "original", "2026-10-27T09:15:00Z")
+        response = _mcp_server.handle_message(
+            _call_tool("edit_entry", {"id": "e1", "tags": ["dup", "dup", "other"]})
+        )
+        assert "error" not in response
+        assert storage.load_entries()[0].tags == ["dup", "other"]
 
 
 class TestEntryIdResolution:

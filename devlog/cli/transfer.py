@@ -55,25 +55,26 @@ def import_cmd(path: str, fmt: str, dry_run: bool, quiet: bool) -> None:
         return
 
     try:
-        existing = storage.load_entries()
+        if dry_run:
+            # Read-only path: no write lock needed.
+            existing = storage.load_entries()
+            to_add, skipped = _io._dedup_against_existing(candidates, existing)
+            if not quiet:
+                _io._emit_import_summary(len(to_add), skipped, unreadable_rows, dry_run=True)
+            return
+
+        # Write path: hold the cross-process write lock across the whole
+        # read-modify-write (load → dedup → save) so a concurrent `add`
+        # is not silently overwritten by the stale full replace below.
+        with storage.storage_write_lock(storage.get_store_path()):
+            existing = storage.load_entries()
+            to_add, skipped = _io._dedup_against_existing(candidates, existing)
+            if to_add:
+                existing.extend(to_add)
+                storage.save_entries(existing)
     except Exception as exc:
         ui.print_error(str(exc))
         sys.exit(2)
-
-    to_add, skipped = _io._dedup_against_existing(candidates, existing)
-
-    if dry_run:
-        if not quiet:
-            _io._emit_import_summary(len(to_add), skipped, unreadable_rows, dry_run=True)
-        return
-
-    if to_add:
-        try:
-            existing.extend(to_add)
-            storage.save_entries(existing)
-        except Exception as exc:
-            ui.print_error(str(exc))
-            sys.exit(2)
 
     if not quiet:
         if to_add:
